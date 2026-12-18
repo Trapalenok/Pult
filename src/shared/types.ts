@@ -25,8 +25,6 @@ export interface ConnectionDefaults {
   ping?: boolean
   /** SNMP v2c polling (UDP 161); needs a community set on this level or above. */
   snmp?: boolean
-  /** Go through the jump host from Settings (on by default once it is set up). */
-  jump?: boolean
 }
 
 export interface Folder {
@@ -36,6 +34,13 @@ export interface Folder {
   tint?: Tint
   kind?: FolderKind
   defaults: ConnectionDefaults
+  /** Remote desktop defaults inherited by child folders and hosts. null explicitly disables a protocol. */
+  remote?: RemoteSettings
+}
+
+export interface RemoteSettings {
+  vnc?: { port?: number; username?: string; viewOnly?: boolean } | null
+  rdp?: { port?: number; username?: string; domain?: string; credentialId?: string } | null
 }
 
 export interface Host {
@@ -44,6 +49,7 @@ export interface Host {
   name: string
   /** Main address: tried first, shown everywhere. */
   address: string
+  description?: string
   /**
    * Up to MAX_ADDRESSES - 1 more addresses of the same device (another VLAN, a management port).
    * Monitoring pings each one; connecting tries them in turn when the one before does not answer.
@@ -55,9 +61,16 @@ export interface Host {
   /** SSH is available unless explicitly disabled for this host. */
   sshEnabled?: boolean
   /** Remote desktops use their own credentials, independent from SSH. */
-  remote?: {
-    vnc?: { port?: number; username?: string; viewOnly?: boolean }
-    rdp?: { port?: number; username?: string; domain?: string }
+  remote?: RemoteSettings
+  /** Remote name discovery: VM placement or the machine's own name. */
+  vm?: {
+    kind: 'windows' | 'linux' | 'windows-host' | 'linux-host'
+    placement?: VmPlacement
+    /** Exact description line maintained for a VM; other text belongs to the user. */
+    managedDescription?: string
+    error?: string
+    errorAt?: number
+    revision?: number
   }
   privateKeyPath?: string
   /** Automatic LLDP with the effective SNMP community; on unless false. */
@@ -66,6 +79,16 @@ export interface Host {
   lldpRevision?: number
   /** Last LLDP snapshot and explicit neighbor bindings. */
   lldp?: LldpSnapshot
+}
+
+export interface VmPlacement {
+  vmName?: string
+  hostName: string
+  hostFqdn?: string
+  hostIp?: string
+  checkedAt: number
+  previousHostName?: string
+  movedAt?: number
 }
 
 /** Addresses a host may have, the main one included. */
@@ -181,6 +204,10 @@ export interface AppSettings {
   theme?: ThemeId
   /** Accent colour; each theme has its own default. */
   accent?: Tint
+  /** Host list order; manual keeps drag-and-drop order. */
+  hostSort?: 'manual' | 'ip'
+  /** Host cards, denser cards, or a table. Absent uses the design system default. */
+  hostView?: 'tiles' | 'compact' | 'list'
   termFontSize?: number
   /** Terminal text and background (#rrggbb) over the theme's own, like Termius. */
   termFg?: string
@@ -191,43 +218,14 @@ export interface AppSettings {
   mapFullNames?: boolean
   /** Seconds between ping/SNMP rounds. */
   monitorInterval?: number
+  /** 0 or absent: VM placement is checked only on demand. */
+  vmIntervalMinutes?: number
   winboxPath?: string
   /** On unless set to false. The password is visible in the process list while WinBox runs. */
   winboxPassPassword?: boolean
-  jump?: JumpHost
   /** Blinking port LEDs and traffic along links on the map. On by default. */
   animations?: boolean
 }
-
-/**
- * One intermediate server that every session goes through: you → jump host → switch. Either an SSH
- * server (e.g. the "master key" Windows server with OpenSSH) or a SOCKS5 proxy. Hosts and folders
- * can opt out with jump: false.
- */
-export interface JumpHost {
-  enabled?: boolean
-  /** 'ssh' when absent (settings saved before SOCKS5 existed). */
-  kind?: JumpKind
-  address?: string
-  /** 22 for SSH, 1080 for SOCKS5 when absent. */
-  port?: number
-  /**
-   * Saved account (Credential.id): the SSH login on the jump host, or the SOCKS5 login and password.
-   * Optional for SOCKS5 (proxy without authentication).
-   */
-  credentialId?: string
-  /** SSH kind only. */
-  algoProfile?: AlgoProfile
-  /**
-   * Monitoring "ping" of hosts behind the jump host goes through it as a TCP connect to the host's
-   * SSH port (ICMP can't cross a SOCKS5 proxy or an SSH tunnel). Off: ICMP ping from this PC.
-   */
-  pingVia?: boolean
-}
-
-export type JumpKind = 'ssh' | 'socks5'
-
-export const JUMP_DEFAULT_PORT: Record<JumpKind, number> = { ssh: 22, socks5: 1080 }
 
 /** A saved set of hosts that opens together, as one tab with all its terminals in a grid. */
 export interface Workspace {
@@ -254,7 +252,7 @@ export interface StoreSnapshot extends Store {
   secretIds: string[]
 }
 
-export type EffectiveSettings = Required<Pick<ConnectionDefaults, 'port' | 'algoProfile' | 'webUrl' | 'winbox' | 'ping' | 'snmp' | 'jump'>> &
+export type EffectiveSettings = Required<Pick<ConnectionDefaults, 'port' | 'algoProfile' | 'webUrl' | 'winbox' | 'ping' | 'snmp'>> &
   Pick<ConnectionDefaults, 'username'>
 
 export interface SessionInfo {
@@ -304,7 +302,7 @@ export interface HostStatus {
   rtt?: number
   /** Last probes, newest last; null = lost. */
   history: (number | null)[]
-  /** Set when the ping was a TCP connect through the jump host, e.g. "TCP :22 через SOCKS5-прокси". */
+  /** Describes the probe method shown to the user. */
   probe?: string
   /**
    * Hosts with several addresses: ping of each, in the host's order. alive/rtt/history above are
@@ -331,6 +329,8 @@ export interface ImportPreview {
   /** Of those, how many ids this base does not have yet (what "merge" would add). */
   fresh: { folders: number; hosts: number; credentials: number; maps: number }
   /** Passwords and communities are inside, encrypted with the password set at export. */
+  protectedMetadata: boolean
+  changedAddresses: string[]
   hasSecrets: boolean
   hasSettings: boolean
 }

@@ -21,26 +21,43 @@ const LOGO = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 64 896 896" wi
 /** Pult Legacy uses Electron 22, the last one for Windows 7 / Server 2012. */
 const EDITION = Number(process.versions.electron.split('.')[0]) <= 22 ? 'Pult Legacy' : 'Pult'
 
-// Plain CSS only (Chromium 108 in Pult Legacy: no color-mix, no nesting). Nothing here loads from anywhere.
+// Plain CSS (Chromium 108 in Pult Legacy: no color-mix, no nesting). Nothing here loads from anywhere.
 const page = () => `<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
 <style>
 html,body{margin:0;height:100%;overflow:hidden;-webkit-user-select:none;user-select:none;cursor:default}
-body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;
+body{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
  background:radial-gradient(120% 90% at 50% 0%,#232a3d 0%,#14161c 70%);color:#f1f3f7;
  font-family:"Segoe UI",system-ui,sans-serif;-webkit-app-region:drag}
-.logo{animation:in .45s cubic-bezier(.2,.8,.2,1) both}
-h1{margin:4px 0 0;font-size:26px;font-weight:600;letter-spacing:.2px;animation:in .45s .08s cubic-bezier(.2,.8,.2,1) both}
-p{margin:0;font-size:12.5px;color:#9aa3b5;animation:in .45s .14s cubic-bezier(.2,.8,.2,1) both}
-.bar{position:relative;width:160px;height:3px;margin-top:10px;border-radius:2px;background:rgba(255,255,255,.1);overflow:hidden}
+.logo{height:84px;animation:in .45s cubic-bezier(.2,.8,.2,1) both}
+.logo svg{width:84px;height:84px}
+h1{margin:0;font-size:25px;font-weight:600;letter-spacing:.2px;animation:in .45s .08s cubic-bezier(.2,.8,.2,1) both}
+.boot{width:326px;margin-top:5px;padding:12px 14px;border:1px solid #343d52;border-radius:7px;
+ background:rgba(8,12,22,.55);font:11px/1.7 Consolas,"Courier New",monospace;color:#adb8ce}
+.boot-title{color:#768baa;letter-spacing:1px;margin-bottom:4px}
+.boot-line{opacity:0;animation:line .3s ease-out forwards;white-space:nowrap}
+.boot-line:nth-child(2){animation-delay:.15s}.boot-line:nth-child(3){animation-delay:.35s}
+.boot-line:nth-child(4){animation-delay:.55s}.boot-line:nth-child(5){animation-delay:.75s}
+.tag{color:#73a6ff}.status{margin-top:3px;color:#dae4f8;min-height:17px}
+.cursor{display:inline-block;width:6px;height:10px;margin-left:4px;background:#73a6ff;animation:blink .8s steps(1) infinite}
+.bar{position:relative;width:326px;height:3px;margin-top:2px;border-radius:2px;background:rgba(255,255,255,.1);overflow:hidden}
 .bar:after{content:"";position:absolute;top:0;left:-40%;width:40%;height:100%;border-radius:2px;background:linear-gradient(90deg,#5E5CE6,#0A6CFF);animation:run 1.1s ease-in-out infinite}
-.ver{position:absolute;bottom:12px;font-size:11px;color:#5d6577}
+.ver{position:absolute;bottom:10px;font-size:11px;color:#747f94}
 @keyframes in{from{opacity:0;transform:translateY(6px) scale(.98)}to{opacity:1;transform:none}}
+@keyframes line{from{opacity:0;transform:translateX(-5px)}to{opacity:1;transform:none}}
+@keyframes blink{50%{opacity:0}}
 @keyframes run{from{left:-40%}to{left:100%}}
 </style></head><body>
 <div class="logo">${LOGO}</div>
 <h1>${EDITION}</h1>
-<p>Загружаю хосты и настройки…</p>
+<div class="boot" aria-live="polite">
+  <div class="boot-title">ЗАПУСК СИСТЕМЫ</div>
+  <div class="boot-line"><span class="tag">NET</span>  Сетевые компоненты</div>
+  <div class="boot-line"><span class="tag">DB </span>  Локальная база и настройки</div>
+  <div class="boot-line"><span class="tag">MAP</span>  Хосты и карты</div>
+  <div class="boot-line"><span class="tag">UI </span>  Рабочая область</div>
+  <div class="status" id="status">Инициализация Pult…<span class="cursor"></span></div>
+</div>
 <div class="bar"></div>
 <div class="ver">версия ${app.getVersion()}</div>
 </body></html>`
@@ -61,7 +78,7 @@ const MAX_MS = 10000
 export function showSplash(main: BrowserWindow, ready: (cb: () => void) => void): void {
   const splash = new BrowserWindow({
     width: 420,
-    height: 300,
+    height: 334,
     frame: false,
     resizable: false,
     movable: true,
@@ -80,6 +97,29 @@ export function showSplash(main: BrowserWindow, ready: (cb: () => void) => void)
   let shownAt: number | undefined
   let mainReady = false
   let done = false
+  let pageLoaded = false
+  let status = 'Инициализация Pult…'
+  let finishTimer: ReturnType<typeof setTimeout> | undefined
+  let maxTimer: ReturnType<typeof setTimeout> | undefined
+  const setStatus = (next: string) => {
+    status = next
+    if (!pageLoaded || splash.isDestroyed()) return
+    void splash.webContents.executeJavaScript(
+      `document.getElementById('status').firstChild.textContent = ${JSON.stringify(next)}`
+    ).catch(() => {})
+  }
+  const onMainLoaded = () => {
+    if (!mainReady) setStatus('Загрузка локальной базы, хостов и карт…')
+  }
+  const cleanup = () => {
+    clearTimeout(finishTimer)
+    clearTimeout(maxTimer)
+    main.webContents.removeListener('did-finish-load', onMainLoaded)
+    main.removeListener('closed', onMainClosed)
+  }
+  const onMainClosed = () => {
+    if (!splash.isDestroyed()) splash.destroy()
+  }
   const swap = () => {
     if (done) return
     done = true
@@ -88,18 +128,34 @@ export function showSplash(main: BrowserWindow, ready: (cb: () => void) => void)
   }
   /** The main window is ready: swap once the logo has been on screen MIN_MS (it may not be shown yet). */
   const finish = () => {
-    mainReady = true
-    if (shownAt !== undefined) setTimeout(swap, Math.max(0, MIN_MS - (Date.now() - shownAt)))
+    if (done) return
+    if (!mainReady) {
+      mainReady = true
+      setStatus('Готово. Открываю рабочую область…')
+    }
+    if (shownAt !== undefined && !finishTimer) finishTimer = setTimeout(swap, Math.max(0, MIN_MS - (Date.now() - shownAt)))
   }
+  splash.webContents.once('did-finish-load', () => {
+    pageLoaded = true
+    setStatus(status)
+  })
+  main.webContents.once('did-finish-load', onMainLoaded)
+  main.once('closed', onMainClosed)
+  splash.once('closed', () => {
+    cleanup()
+    // Alt+F4 on the splash still opens Pult instead of leaving a hidden main window.
+    if (!done) {
+      done = true
+      if (!main.isDestroyed()) main.show()
+    }
+  })
   splash.once('ready-to-show', () => {
     if (done) return
     splash.show()
     shownAt = Date.now()
     if (mainReady) finish()
   })
-  splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(page())}`)
+  void splash.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(page())}`).catch(swap)
   ready(finish)
-  setTimeout(swap, MAX_MS)
-  // Closing the splash (Alt + F4) does not stop the start; closing the main window takes the splash too.
-  main.once('closed', () => !splash.isDestroyed() && splash.destroy())
+  maxTimer = setTimeout(swap, MAX_MS)
 }

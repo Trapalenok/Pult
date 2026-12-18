@@ -25,8 +25,6 @@ export interface PortsParams {
   /** "22,80,443,8000-8010" */
   ports: string
   timeoutMs: number
-  /** Connect from the jump host (мастер-кей) instead of this PC. */
-  viaJump: boolean
 }
 
 export interface SweepParams {

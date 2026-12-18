@@ -1,5 +1,5 @@
 import { dropOwn, effectiveSettings, folderChain, INHERIT_LABEL, ownFields, type InheritField } from '@shared/inherit'
-import { hostAddresses, type AlgoProfile, type Folder, type FolderKind, type Host, type HostIcon, type HostStatus, type Store, type StoreSnapshot, type Tint } from '@shared/types'
+import { hostAddresses, remoteSecretId, type AlgoProfile, type Folder, type FolderKind, type Host, type HostIcon, type HostStatus, type Store, type StoreSnapshot, type Tint } from '@shared/types'
 import type { MenuItem } from './design/components'
 import type { IconName } from './design/icons'
 
@@ -110,12 +110,43 @@ export function formatRtt(ms?: number): string | undefined {
   return ms < 1 ? '<1 мс' : `${Math.round(ms)} мс`
 }
 
+/** Compare addresses numerically: IPv4, then IPv6, then hostnames. */
+export function compareHostIp(a: Host, b: Host): number {
+  const key = (address: string): { family: number; parts: number[] } => {
+    const value = address.trim().replace(/^\[|\]$/g, '').split('%')[0]
+    const v4 = value.split('.')
+    if (v4.length === 4 && v4.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255))
+      return { family: 0, parts: v4.map(Number) }
+    if (value.includes(':') && /^[\da-f:]+$/i.test(value)) {
+      const halves = value.split('::')
+      if (halves.length <= 2) {
+        const left = halves[0] ? halves[0].split(':') : []
+        const right = halves[1] ? halves[1].split(':') : []
+        const missing = 8 - left.length - right.length
+        const parts = [...left, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...right]
+        if (missing >= 0 && parts.length === 8 && parts.every((part) => /^[\da-f]{1,4}$/i.test(part)))
+          return { family: 1, parts: parts.map((part) => parseInt(part, 16)) }
+      }
+    }
+    return { family: 2, parts: [] }
+  }
+  const first = key(a.address)
+  const second = key(b.address)
+  if (first.family !== second.family) return first.family - second.family
+  if (first.family !== 2) {
+    for (let i = 0; i < first.parts.length; i++) {
+      if (first.parts[i] !== second.parts[i]) return first.parts[i] - second.parts[i]
+    }
+  }
+  return a.address.localeCompare(b.address, undefined, { numeric: true, sensitivity: 'base' }) || a.name.localeCompare(b.name)
+}
+
 /** How many of these hosts and folders set something themselves, per setting. */
 export function ownSummary(store: StoreSnapshot, hostIds: string[], folderIds: string[]): { items: number; fields: Partial<Record<InheritField, number>> } {
   const want = { h: new Set(hostIds), f: new Set(folderIds) }
   const levels = [
-    ...store.hosts.filter((h) => want.h.has(h.id)).map((h) => ownFields(h.id, h.overrides, store.secretIds)),
-    ...store.folders.filter((f) => want.f.has(f.id)).map((f) => ownFields(f.id, f.defaults, store.secretIds))
+    ...store.hosts.filter((h) => want.h.has(h.id)).map((h) => ownFields(h.id, h.overrides, store.secretIds, h.remote)),
+    ...store.folders.filter((f) => want.f.has(f.id)).map((f) => ownFields(f.id, f.defaults, store.secretIds, f.remote))
   ]
   const fields: Partial<Record<InheritField, number>> = {}
   levels.forEach((l) => l.forEach((x) => (fields[x] = (fields[x] ?? 0) + 1)))
@@ -128,23 +159,27 @@ export const describeOwn = (fields: Partial<Record<InheritField, number>>) =>
 
 /**
  * These hosts and folders drop every connection setting of their own (login and password, port,
- * algorithms, jump-host, monitoring, web, WinBox) and take them from their folders again.
+ * algorithms, monitoring, web, WinBox) and take them from their folders again.
  * Returns the new base and the own passwords to delete.
  */
 export function inheritFromFolders(store: StoreSnapshot, hostIds: string[], folderIds: string[]): { store: StoreSnapshot; ops: [string, null][] } {
   const want = { h: new Set(hostIds), f: new Set(folderIds) }
   const ops: [string, null][] = []
-  const reset = <T extends { id: string }>(x: T, d: Host['overrides']) => {
-    const own = ownFields(x.id, d, store.secretIds)
+  const reset = <T extends { id: string; remote?: Host['remote'] }>(x: T, d: Host['overrides']) => {
+    const own = ownFields(x.id, d, store.secretIds, x.remote)
     if (own.includes('login') && store.secretIds.includes(x.id)) ops.push([x.id, null])
+    for (const protocol of ['vnc', 'rdp'] as const) {
+      const secretId = remoteSecretId(protocol, x.id)
+      if (store.secretIds.includes(secretId)) ops.push([secretId, null])
+    }
     return dropOwn(d, own)
   }
   return {
     ops,
     store: {
       ...store,
-      hosts: store.hosts.map((h) => (want.h.has(h.id) ? { ...h, overrides: reset(h, h.overrides) } : h)),
-      folders: store.folders.map((f) => (want.f.has(f.id) ? { ...f, defaults: reset(f, f.defaults) } : f))
+      hosts: store.hosts.map((h) => (want.h.has(h.id) ? { ...h, overrides: reset(h, h.overrides), remote: undefined } : h)),
+      folders: store.folders.map((f) => (want.f.has(f.id) ? { ...f, defaults: reset(f, f.defaults), remote: undefined } : f))
     }
   }
 }
@@ -163,6 +198,21 @@ export function moveInto<T extends Store>(store: T, hostIds: string[], folderIds
     folders: store.folders.map((f) => (fs.has(f.id) ? { ...f, parentId: target } : f)),
     hosts: store.hosts.map((h) => (hs.has(h.id) ? { ...h, folderId: target } : h))
   }
+}
+
+/** Reorder hosts in one folder while preserving every other host's position. */
+export function reorderHosts<T extends Store>(store: T, ids: string[], targetId: string, after: boolean): T {
+  const target = store.hosts.find((h) => h.id === targetId)
+  if (!target) return store
+  const moving = new Set(ids.filter((id) => id !== targetId && store.hosts.some((h) => h.id === id && h.folderId === target.folderId)))
+  if (!moving.size) return store
+  const folderHosts = store.hosts.filter((h) => h.folderId === target.folderId)
+  const dragged = folderHosts.filter((h) => moving.has(h.id))
+  const remaining = folderHosts.filter((h) => !moving.has(h.id))
+  const at = remaining.findIndex((h) => h.id === targetId) + (after ? 1 : 0)
+  remaining.splice(at, 0, ...dragged)
+  let index = 0
+  return { ...store, hosts: store.hosts.map((h) => h.folderId === target.folderId ? remaining[index++] : h) }
 }
 
 /** Where connect, web and WinBox go by default: the first address that answered the last ping, else the main one. */
@@ -189,7 +239,7 @@ export function addressAlive(st: HostStatus | undefined, address: string): boole
 }
 
 /** Search text of a host: name and every address. */
-export const hostSearchText = (h: Host) => `${h.name} ${hostAddresses(h).join(' ')}`.toLowerCase()
+export const hostSearchText = (h: Host) => `${h.name} ${h.description ?? ''} ${hostAddresses(h).join(' ')}`.toLowerCase()
 
 /** What deleting these folders (with everything in them) and hosts takes away. */
 export function deletionScope(store: Store, hostIds: string[], folderIds: string[]): { folders: Set<string>; hosts: Set<string> } {

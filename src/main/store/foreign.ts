@@ -1,6 +1,6 @@
 import { dialog, type BrowserWindow } from 'electron'
 import { randomUUID } from 'crypto'
-import { readFileSync, statSync } from 'fs'
+import { readFile, stat } from 'fs/promises'
 import { basename } from 'path'
 import initSqlJs, { type SqlJsStatic } from 'sql.js'
 import type { ForeignOptions, ForeignPlan, ForeignPreview, StoreSnapshot } from '@shared/types'
@@ -29,9 +29,9 @@ export async function foreignPick(win: BrowserWindow | null): Promise<ForeignPre
   }
   const { canceled, filePaths } = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
   if (canceled || !filePaths[0]) return null
-  if (statSync(filePaths[0]).size > 512 * 1024 * 1024) throw new Error('Файл больше 512 МБ, это вряд ли база хостов')
+  if ((await stat(filePaths[0])).size > 512 * 1024 * 1024) throw new Error('Файл больше 512 МБ, это вряд ли база хостов')
   const name = basename(filePaths[0])
-  const file = await readForeign(readFileSync(filePaths[0]), name, SQL)
+  const file = await readForeign(await readFile(filePaths[0]), name, SQL)
   if (!file.tables.length) throw new Error('В файле не нашлось ни одной таблицы')
   pending = { token: randomUUID(), file }
   return { token: pending.token, fileName: name, format: file.format, ...previewTables(file) }

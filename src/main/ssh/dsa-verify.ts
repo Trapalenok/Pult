@@ -20,11 +20,14 @@ class Der {
   }
 
   private header(tag: number): number {
+    if (this.pos >= this.buf.length) throw new Error('DER: truncated')
     if (this.buf[this.pos++] !== tag) throw new Error('DER: unexpected tag')
+    if (this.pos >= this.buf.length) throw new Error('DER: truncated')
     let len = this.buf[this.pos++]
     if (len & 0x80) {
       const n = len & 0x7f
       if (n < 1 || n > 4) throw new Error('DER: bad length')
+      if (this.pos + n > this.buf.length) throw new Error('DER: truncated')
       len = 0
       for (let i = 0; i < n; i++) len = len * 256 + this.buf[this.pos++]
     }
@@ -55,7 +58,8 @@ class Der {
 
   bitString(): Der {
     const len = this.header(0x03)
-    // First byte: number of unused bits, always 0 here.
+    if (len < 1) throw new Error('DER: empty bit string')
+    if (this.buf[this.pos] !== 0) throw new Error('DER: non-zero unused bits')
     const inner = new Der(this.buf.subarray(this.pos + 1, this.pos + len))
     this.pos += len
     return inner
@@ -108,7 +112,7 @@ function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
   return result
 }
 
-function modInverse(a: bigint, m: bigint): bigint {
+function modInverse(a: bigint, m: bigint): bigint | null {
   let [oldR, r] = [a % m, m]
   let [oldS, s] = [1n, 0n]
   while (r !== 0n) {
@@ -116,6 +120,7 @@ function modInverse(a: bigint, m: bigint): bigint {
     ;[oldR, r] = [r, oldR - qt * r]
     ;[oldS, s] = [s, oldS - qt * s]
   }
+  if (oldR !== 1n) return null
   return ((oldS % m) + m) % m
 }
 
@@ -124,6 +129,7 @@ const bitLength = (n: bigint) => n.toString(2).length
 /** Verifies a DER (r, s) DSA signature of data hashed with `algorithm` (sha1 for ssh-dss). */
 export function dsaVerify(algorithm: string, data: Buffer, key: DsaKey, signature: Buffer): boolean {
   const { p, q, g, y } = key
+  if (p <= 2n || q <= 2n || g <= 1n || g >= p || y <= 1n || y >= p) return false
   let r: bigint, s: bigint
   try {
     const sig = new Der(signature).seq()
@@ -139,6 +145,7 @@ export function dsaVerify(algorithm: string, data: Buffer, key: DsaKey, signatur
   const excess = digest.length * 8 - bitLength(q)
   if (excess > 0) z >>= BigInt(excess)
   const w = modInverse(s, q)
+  if (w === null) return false
   const u1 = (z * w) % q
   const u2 = (r * w) % q
   const v = ((modPow(g, u1, p) * modPow(y, u2, p)) % p) % q

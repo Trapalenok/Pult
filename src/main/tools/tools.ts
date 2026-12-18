@@ -1,8 +1,7 @@
 import { spawn, type ChildProcess } from 'child_process'
 import { promises as dns } from 'dns'
-import { connect, isIP } from 'net'
+import { connect, isIP, type Socket } from 'net'
 import { StringDecoder } from 'string_decoder'
-import type { Duplex } from 'stream'
 import {
   parsePorts,
   parseRange,
@@ -23,8 +22,6 @@ import { decodeCp866, parseHop, parseTtl } from './parse'
 
 const win = process.platform === 'win32'
 type Emit = (ev: ToolEvent) => void
-/** Opens address:port from the jump host; rejects when it can't. */
-export type JumpForward = (address: string, port: number) => Promise<Duplex>
 
 /** Text decoder for the system ping/tracert: OEM code page on Windows, UTF-8 elsewhere. */
 function consoleDecoder(): (b: Buffer) => string {
@@ -62,13 +59,17 @@ function pingOnce(address: string, timeoutMs: number, size: number, track: (p: C
     let out = ''
     const p = spawn('ping', args, { windowsHide: true })
     track(p)
+    const timer = setTimeout(() => p.kill(), timeoutMs + 3000)
     p.stdout.on('data', (d: Buffer) => (out += d.toString('latin1')))
-    p.on('error', () => resolve({ rtt: null }))
+    p.on('error', () => {
+      clearTimeout(timer)
+      resolve({ rtt: null })
+    })
     p.on('close', () => {
+      clearTimeout(timer)
       const rtt = parseRtt(out)
       resolve({ rtt, ttl: rtt === null ? undefined : parseTtl(out) })
     })
-    setTimeout(() => p.kill(), timeoutMs + 3000)
   })
 }
 
@@ -76,6 +77,7 @@ class Run {
   stopped = false
   constructor(readonly owner: number) {}
   private procs = new Set<ChildProcess>()
+  private sockets = new Set<Socket>()
 
   track = (p: ChildProcess) => {
     this.procs.add(p)
@@ -83,9 +85,16 @@ class Run {
     if (this.stopped) p.kill()
   }
 
+  trackSocket = (s: Socket) => {
+    this.sockets.add(s)
+    s.once('close', () => this.sockets.delete(s))
+    if (this.stopped) s.destroy()
+  }
+
   stop(): void {
     this.stopped = true
     for (const p of this.procs) p.kill()
+    for (const s of this.sockets) s.destroy()
   }
 }
 
@@ -133,10 +142,11 @@ function runTrace(run: Run, p: TraceParams, emit: Emit): Promise<void> {
   })
 }
 
-function probeDirect(host: string, port: number, timeoutMs: number): Promise<{ state: PortState; ms?: number }> {
+function probeDirect(host: string, port: number, timeoutMs: number, trackSocket: (s: Socket) => void): Promise<{ state: PortState; ms?: number }> {
   return new Promise((resolve) => {
     const started = Date.now()
     const sock = connect({ host, port })
+    trackSocket(sock)
     const done = (state: PortState) => {
       sock.destroy()
       resolve(state === 'open' ? { state, ms: Date.now() - started } : { state })
@@ -148,39 +158,21 @@ function probeDirect(host: string, port: number, timeoutMs: number): Promise<{ s
   })
 }
 
-function probeJump(fwd: JumpForward, host: string, port: number, timeoutMs: number): Promise<{ state: PortState; ms?: number }> {
-  const started = Date.now()
-  return new Promise((resolve) => {
-    // The jump host's own TCP timeout can be long; ours wins.
-    const timer = setTimeout(() => resolve({ state: 'filtered' }), timeoutMs + 1000)
-    fwd(host, port).then(
-      (st) => {
-        clearTimeout(timer)
-        st.destroy()
-        resolve({ state: 'open', ms: Date.now() - started })
-      },
-      () => (clearTimeout(timer), resolve({ state: 'closed' }))
-    )
-  })
-}
-
-async function runPorts(run: Run, p: PortsParams, emit: Emit, jump?: JumpForward): Promise<void> {
+async function runPorts(run: Run, p: PortsParams, emit: Emit): Promise<void> {
   const target = checkTarget(p.target)
   const ports = parsePorts(p.ports)
   const timeout = clampInt(p.timeoutMs, 100, 10000, 1500)
-  if (p.viaJump && !jump) throw new Error('Jump-host не настроен (Настройки → Jump-host)')
   const queue = [...ports]
   let done = 0
   const worker = async () => {
     for (let port = queue.shift(); port !== undefined && !run.stopped; port = queue.shift()) {
-      const r = p.viaJump && jump ? await probeJump(jump, target, port, timeout) : await probeDirect(target, port, timeout)
+      const r = await probeDirect(target, port, timeout, run.trackSocket)
       if (run.stopped) return
       emit({ type: 'port', port, ...r })
       emit({ type: 'progress', done: ++done, total: ports.length })
     }
   }
-  // Through the jump host every probe is a channel in one SSH connection: keep it gentle.
-  await Promise.all(Array.from({ length: Math.min(p.viaJump ? 8 : 128, ports.length) }, worker))
+  await Promise.all(Array.from({ length: Math.min(128, ports.length) }, worker))
 }
 
 async function runSweep(run: Run, p: SweepParams, emit: Emit): Promise<void> {
@@ -203,8 +195,6 @@ async function runSweep(run: Run, p: SweepParams, emit: Emit): Promise<void> {
 export class Tools {
   private runs = new Map<string, Run>()
 
-  constructor(private jump: () => JumpForward | undefined) {}
-
   start<K extends ToolKind>(id: string, kind: K, params: ToolParams[K], owner: number, emit: Emit): void {
     this.stop(id)
     const run = new Run(owner)
@@ -216,7 +206,7 @@ export class Tools {
         case 'trace':
           return runTrace(run, params as TraceParams, emit)
         case 'ports':
-          return runPorts(run, params as PortsParams, emit, (params as PortsParams).viaJump ? this.jump() : undefined)
+          return runPorts(run, params as PortsParams, emit)
         case 'sweep':
           return runSweep(run, params as SweepParams, emit)
       }

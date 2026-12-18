@@ -1,13 +1,16 @@
 {
   "name": "ssh-client",
-  "version": "0.6.1",
+  "version": "0.7.3",
   "description": "Pult: local network console with SSH, web UI, WinBox, network tools and an encrypted local base",
   "main": "./out/main/index.js",
   "private": true,
   "license": "MIT",
   "scripts": {
+    "test:sftp": "esbuild test/sftp.mjs --bundle --platform=node --format=esm --external:ssh2 --outfile=out/test/sftp.mjs && node out/test/sftp.mjs",
     "test:transfer": "node test/config-transfer.mjs",
-    "test:remote": "esbuild src/main/integrations/mstsc.ts src/renderer/src/VncChannel.ts --bundle --platform=node --format=cjs --outdir=out/test --out-extension:.js=.cjs && node test/direct-remote.mjs",
+    "test:remote": "esbuild src/main/integrations/mstsc.ts src/main/integrations/rdp-credential-cleanup.ts src/renderer/src/VncChannel.ts --bundle --platform=node --format=cjs --alias:@shared=./src/shared --outdir=out/test --out-extension:.js=.cjs && node test/direct-remote.mjs",
+    "test:host-management": "esbuild src/renderer/src/util.ts src/renderer/src/sheets/BulkHostSheet.tsx --bundle --platform=node --format=cjs --external:react --alias:@shared=./src/shared --outdir=out/test/host-management --outbase=src/renderer/src --out-extension:.js=.cjs && node test/host-management.mjs",
+    "test:vm-placement": "esbuild src/main/vm/scan.ts --bundle --platform=node --format=cjs --external:electron --external:ssh2 --alias:@shared=./src/shared --outfile=out/test/vm/scan.cjs && node test/vm-placement.mjs",
     "test:lldp": "esbuild test/lldp.mjs --bundle --platform=node --format=esm --external:net-snmp --alias:@shared=./src/shared --log-level=warning --outfile=out/test/lldp.mjs && node out/test/lldp.mjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
@@ -21,14 +24,20 @@
     "test:dsa": "node scripts/electron-node.cjs --experimental-strip-types test/dsa-verify.mjs",
     "test:foreign": "node --experimental-strip-types test/foreign-import.mjs",
     "test:tools": "node --experimental-strip-types test/net-tools.mjs",
-    "test:socks5": "node --experimental-strip-types test/socks5.mjs",
     "test:inherit": "esbuild test/inherit.mjs --bundle --platform=node --format=esm --alias:@shared=./src/shared --log-level=warning --outfile=out/test/inherit.mjs && node out/test/inherit.mjs",
-    "test:burst": "esbuild test/burst-open.mjs --bundle --platform=node --format=esm --external:ssh2 --log-level=warning --outfile=out/test/burst-open.mjs && node out/test/burst-open.mjs",
     "test:addresses": "node --experimental-strip-types test/addresses.mjs",
     "test:pack": "esbuild test/pack-direct.mjs --bundle --platform=node --format=esm --external:ssh2 --log-level=warning --outfile=out/test/pack-direct.mjs && node out/test/pack-direct.mjs",
     "test:monitor": "node test/monitor.mjs",
+    "test:shutdown": "node --experimental-strip-types test/shutdown.mjs",
+    "test:shutdown-pending": "esbuild test/shutdown-pending.mjs --bundle --platform=node --format=esm --log-level=warning --outfile=out/test/shutdown-pending.mjs && node out/test/shutdown-pending.mjs",
     "test:reconnect": "esbuild test/reconnect.mjs --bundle --platform=node --format=esm --external:ssh2 --log-level=warning --outfile=out/test/reconnect.mjs && node out/test/reconnect.mjs",
-    "test:login": "esbuild test/login-prompt.mjs --bundle --platform=node --format=esm --external:ssh2 --log-level=warning --outfile=out/test/login-prompt.mjs && node out/test/login-prompt.mjs"
+    "test:lifecycle": "esbuild test/session-lifecycle.mjs --bundle --platform=node --format=esm --external:ssh2 --log-level=warning --outfile=out/test/session-lifecycle.mjs && node out/test/session-lifecycle.mjs",
+    "test:login": "esbuild test/login-prompt.mjs --bundle --platform=node --format=esm --external:ssh2 --log-level=warning --outfile=out/test/login-prompt.mjs && node out/test/login-prompt.mjs",
+    "test": "node scripts/test-all.cjs",
+    "test:ping-parse": "node --experimental-strip-types test/ping-parse.mjs",
+    "test:session-tabs": "node --experimental-strip-types test/session-tabs.mjs",
+    "test:atomic-download": "node --experimental-strip-types test/atomic-download.mjs",
+    "test:e2e": "node scripts/test-e2e.cjs"
   },
   "dependencies": {
     "@novnc/novnc": "^1.7.0",
@@ -50,13 +59,14 @@
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "@xyflow/react": "^12.12.0",
-    "electron": "^44.7.0",
-    "electron-builder": "^26.15.3",
+    "electron": "^44.13.2",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^5.0.0",
+    "playwright": "^1.66.1",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
     "typescript": "^5.9.3",
-    "vite": "^7.3.7"
+    "vite": "^7.3.8"
   },
   "build": {
     "appId": "local.sshclient",
@@ -70,6 +80,12 @@
       "!out/test/**",
       "!**/node_modules/**/build/Release/**",
       "!**/node_modules/**/*.node"
+    ],
+    "extraResources": [
+      {
+        "from": "build/icon.png",
+        "to": "build/icon.png"
+      }
     ],
     "npmRebuild": false,
     "win": {
@@ -105,5 +121,8 @@
       ]
     },
     "publish": null
+  },
+  "overrides": {
+    "tar": "8.1.9"
   }
 }

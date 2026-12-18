@@ -91,21 +91,39 @@ export function TerminalView({ sessionId, visible, focused, onInput }: Props) {
     })
     const f = new FitAddon()
     term.loadAddon(f)
-    term.open(el.current!)
+    const container = el.current!
+    term.open(container)
     fit.current = f
     term.onData((d) => inputRef.current(sessionId, d))
     term.onResize(({ cols, rows }) => window.api.resize(sessionId, cols, rows))
-    // Copy on select, paste on right click: the usual network-engineer habit from PuTTY/SecureCRT.
-    term.onSelectionChange(() => term.hasSelection() && navigator.clipboard.writeText(term.getSelection()))
+    const paste = () => { void window.api.clipboardRead().then((t) => t && inputRef.current(sessionId, t)).catch(() => {}) }
+    const copy = () => { if (term.hasSelection()) void window.api.clipboardWrite(term.getSelection()).catch(() => {}) }
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== 'keydown') return true
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.code === 'KeyC') { copy(); return false }
+      if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.code === 'KeyV') { paste(); return false }
+      if ((event.ctrlKey || event.metaKey) && event.code === 'KeyC' && term.hasSelection()) { copy(); return false }
+      if ((event.ctrlKey || event.metaKey) && event.code === 'KeyV') { paste(); return false }
+      return true
+    })
+    term.onSelectionChange(copy)
     const onContext = (e: MouseEvent) => {
       e.preventDefault()
-      navigator.clipboard.readText().then((t) => t && inputRef.current(sessionId, t))
+      if (term.hasSelection()) copy()
+      else paste()
     }
-    el.current!.addEventListener('contextmenu', onContext)
+    container.addEventListener('contextmenu', onContext)
 
     // A view can mount long after the session started (popped-out window, window returned):
     // replay the scrollback, then the live chunks that came after it.
     let disposed = false
+    let raf = 0
+    const scheduleFit = () => {
+      cancelAnimationFrame(raf)
+      raf = requestAnimationFrame(() => {
+        if (!disposed && container.offsetParent && container.clientWidth > 0 && container.clientHeight > 0) f.fit()
+      })
+    }
     waiting.set(sessionId, [])
     window.api.scrollback(sessionId).then(({ data, end }) => {
       if (disposed) return
@@ -115,6 +133,11 @@ export function TerminalView({ sessionId, visible, focused, onInput }: Props) {
       waiting.delete(sessionId)
       terminals.set(sessionId, entry)
       if (focusRef.current) term.focus()
+    }, (err) => {
+      if (disposed) return
+      waiting.delete(sessionId)
+      terminals.set(sessionId, { term, end: 0 })
+      term.write(`\r\n\x1b[31m[ошибка загрузки буфера: ${err instanceof Error ? err.message : String(err)}]\x1b[0m\r\n`)
     })
 
     const media = matchMedia('(prefers-color-scheme: dark)')
@@ -123,16 +146,18 @@ export function TerminalView({ sessionId, visible, focused, onInput }: Props) {
       // The design system brings its own mono font (JetBrains Mono / IBM Plex Mono).
       term.options.fontFamily = getComputedStyle(document.documentElement).getPropertyValue('--font-mono')
       term.options.fontSize = Number(getComputedStyle(document.documentElement).getPropertyValue('--term-font-size')) || 13
-      if (el.current?.offsetParent) f.fit()
+      scheduleFit()
     }
     media.addEventListener('change', onScheme)
     window.addEventListener('themechange', onScheme)
 
-    const ro = new ResizeObserver(() => el.current?.offsetParent && f.fit())
-    ro.observe(el.current!)
+    const ro = new ResizeObserver(scheduleFit)
+    ro.observe(container)
     return () => {
       disposed = true
+      cancelAnimationFrame(raf)
       ro.disconnect()
+      container.removeEventListener('contextmenu', onContext)
       media.removeEventListener('change', onScheme)
       window.removeEventListener('themechange', onScheme)
       if (terminals.get(sessionId)?.term === term) terminals.delete(sessionId)
@@ -142,7 +167,12 @@ export function TerminalView({ sessionId, visible, focused, onInput }: Props) {
   }, [sessionId])
 
   useEffect(() => {
-    if (visible) fit.current?.fit()
+    if (!visible) return
+    const raf = requestAnimationFrame(() => {
+      const node = el.current
+      if (node && node.offsetParent && node.clientWidth > 0 && node.clientHeight > 0) fit.current?.fit()
+    })
+    return () => cancelAnimationFrame(raf)
   }, [visible])
 
   useEffect(() => {

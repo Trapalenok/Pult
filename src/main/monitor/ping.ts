@@ -1,12 +1,12 @@
 import { spawn } from 'child_process'
-import type { Duplex } from 'stream'
 
 /**
  * One ICMP echo through the system ping (no admin rights, no raw sockets).
  * Resolves to the round-trip in ms, or null if there was no reply.
  * Windows prints localized text in the OEM code page; only "TTL=" and the digits are relied on.
  */
-export function ping(address: string, timeoutMs = 1000): Promise<number | null> {
+export function ping(address: string, timeoutMs = 1000, signal?: AbortSignal): Promise<number | null> {
+  if (!address || /^[-/]/.test(address) || signal?.aborted) return Promise.resolve(null)
   const win = process.platform === 'win32'
   const args = win
     ? ['-n', '1', '-w', String(timeoutMs), address]
@@ -14,10 +14,21 @@ export function ping(address: string, timeoutMs = 1000): Promise<number | null> 
   return new Promise((resolve) => {
     let out = ''
     const p = spawn('ping', args, { windowsHide: true })
+    let done = false
+    const finish = (value: number | null) => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+      resolve(value)
+    }
+    const abort = () => { p.kill(); finish(null) }
+    const timer = setTimeout(() => { p.kill(); finish(null) }, timeoutMs + 2000)
+    signal?.addEventListener('abort', abort, { once: true })
+    if (signal?.aborted) abort()
     p.stdout.on('data', (d: Buffer) => (out += d.toString('latin1')))
-    p.on('error', () => resolve(null))
-    p.on('close', () => resolve(parseRtt(out)))
-    setTimeout(() => p.kill(), timeoutMs + 2000)
+    p.on('error', () => finish(null))
+    p.on('close', () => finish(parseRtt(out)))
   })
 }
 
@@ -27,9 +38,9 @@ export function ping(address: string, timeoutMs = 1000): Promise<number | null> 
  * drops the packet that triggered ARP resolution; its CPU also rate-limits ICMP, and dozens of
  * echoes go out at once. The later tries wait longer, for a busy control plane.
  */
-export async function pingRetry(address: string, tries = 3): Promise<number | null> {
-  for (let i = 0; i < tries; i++) {
-    const rtt = await ping(address, i === 0 ? 1000 : 2000)
+export async function pingRetry(address: string, tries = 3, signal?: AbortSignal): Promise<number | null> {
+  for (let i = 0; i < tries && !signal?.aborted; i++) {
+    const rtt = await ping(address, i === 0 ? 1000 : 2000, signal)
     if (rtt !== null) return rtt
   }
   return null
@@ -45,41 +56,4 @@ export function parseRtt(out: string): number | null {
   const v = Number(m[2].replace(',', '.'))
   // "<1ms": under a millisecond.
   return m[1] === '<' ? v / 2 : v
-}
-
-/** tcpPing with one more try before giving up. */
-export async function tcpPingRetry(open: TcpOpen, address: string, port: number): Promise<number | null> {
-  return (await tcpPing(open, address, port)) ?? tcpPing(open, address, port, 5000)
-}
-
-/** Opens address:port from the jump host / proxy; rejects when it can't. */
-export type TcpOpen = (address: string, port: number) => Promise<Duplex>
-
-/**
- * "Ping" through a jump host or SOCKS5 proxy, where ICMP can't go: time to open a TCP connection to
- * address:port from there. A refused port still means the host answered, so it counts as alive.
- * Resolves to ms, or null when nothing answered in time (or the proxy itself is down).
- */
-export function tcpPing(open: TcpOpen, address: string, port: number, timeoutMs = 3000): Promise<number | null> {
-  const started = Date.now()
-  return new Promise((resolve) => {
-    let done = false
-    const finish = (v: number | null) => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      resolve(v)
-    }
-    const timer = setTimeout(() => finish(null), timeoutMs)
-    open(address, port).then(
-      (st) => {
-        st.destroy()
-        finish(Date.now() - started)
-      },
-      (e: Error & { reply?: number }) => {
-        // SOCKS5 reply 5 / OpenSSH "Connection refused": the host sent RST, so it is up.
-        finish(e.reply === 5 || /refused|отказано/i.test(e.message) ? Date.now() - started : null)
-      }
-    )
-  })
 }

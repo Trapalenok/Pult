@@ -8,6 +8,7 @@ import { MapScreen } from './map/MapScreen'
 import { CredentialsScreen } from './screens/CredentialsScreen'
 import { HostsScreen } from './screens/HostsScreen'
 import { groupKey, SessionsScreen, visibleSessions, type Layout, type SessionGroup } from './screens/SessionsScreen'
+import { ensureHostMultiplicity, mergeSessionTabs } from './session-tabs'
 import { SettingsScreen } from './screens/SettingsScreen'
 import { ToolsScreen, type ToolsTarget } from './screens/ToolsScreen'
 import { AppearanceSheet, applyAppearance } from './sheets/AppearanceSheet'
@@ -16,25 +17,28 @@ import type { LoginDraft } from './sheets/fields'
 import { FolderSheet } from './sheets/FolderSheet'
 import { HostKeySheet } from './sheets/HostKeySheet'
 import { HostSheet, type SecretEdits } from './sheets/HostSheet'
+import { BulkHostSheet, applyBulkHostChanges, type BulkHostChanges } from './sheets/BulkHostSheet'
 import type { PaneSession } from './terminal/TerminalPane'
 import { WorkspaceSheet } from './sheets/WorkspaceSheet'
 import { closedNotice, noticeToTerminal, writeToTerminal } from './terminal/TerminalView'
 import { ask, choose, ConfirmHost } from './design/confirm'
-import { contentsText, deletionScope, describeOwn, errorText, healthSummary, hostsInSubtree, hostTint, inheritFromFolders, kindMeta, moveInto, newId, ownSummary, plural, removeItems, subtreeIds } from './util'
+import { contentsText, deletionScope, describeOwn, errorText, healthSummary, hostsInSubtree, hostTint, inheritFromFolders, kindMeta, moveInto, newId, ownSummary, plural, removeItems, reorderHosts, subtreeIds } from './util'
 
 const DEL = { ok: 'Удалить', destructive: true }
 
 type Screen = 'hosts' | 'sessions' | 'map' | 'tools' | 'credentials' | 'settings'
 type Editing =
   | { kind: 'host'; host: Host | null; folderId?: string | null }
+  | { kind: 'bulk-hosts'; hostIds: string[] }
   | { kind: 'folder'; folder: Folder | null; parentId: string | null }
   | { kind: 'credential'; credential: Credential | null }
   | { kind: 'appearance'; folderIds: string[]; hostIds: string[] }
-  | { kind: 'workspace'; workspace: Workspace | null; hostIds?: string[]; name?: string; groupId?: string }
+  | { kind: 'workspace'; workspace: Workspace | null; hostIds?: string[]; name?: string; groupId?: string; sessionId?: string }
   | null
 
 export function App() {
   const [store, setStore] = useState<StoreSnapshot | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
   const [screen, setScreen] = useState<Screen>('hosts')
   const [toolsTarget, setToolsTarget] = useState<ToolsTarget | null>(null)
   const [toolsOpen, setToolsOpen] = useState(false)
@@ -53,6 +57,7 @@ export function App() {
     return () => clearTimeout(t)
   }, [error, errorHeld])
   const [status, setStatus] = useState<Map<string, HostStatus>>(new Map())
+  const [vmScanning, setVmScanning] = useState<Set<string>>(new Set())
   const [keyPrompts, setKeyPrompts] = useState<HostKeyPrompt[]>([])
   /** Set by "Доверять всем новым" until every pending connection is through. */
   const trustNewRef = useRef(false)
@@ -91,8 +96,14 @@ export function App() {
   groupRef.current = group
 
   useEffect(() => {
-    window.api.loadStore().then((s) => (setStore(s), applyTheme(s.settings)))
-    window.api.monitorAll().then((all) => setStatus(new Map(all.map((s) => [s.hostId, s]))))
+    window.api.loadStore().then(
+      (s) => (setStore(s), applyTheme(s.settings)),
+      (e) => setLoadError(errorText(e))
+    )
+    window.api.monitorAll().then(
+      (all) => setStatus(new Map(all.map((s) => [s.hostId, s]))),
+      (e) => setError({ title: 'Не удалось загрузить статусы мониторинга', text: errorText(e) })
+    )
     const offMonitor = window.api.onMonitor((changed) =>
       setStatus((m) => {
         const n = new Map(m)
@@ -124,16 +135,23 @@ export function App() {
 
   // Once React has committed the first screen with the base, the start-up logo window gives way to this one.
   // An effect, not a timer or requestAnimationFrame: the window is still hidden, and Chromium holds both back there.
-  const loaded = store !== null
+  const loaded = store !== null || loadError !== null
   useEffect(() => void (loaded && window.api.ready()), [loaded])
 
   const save = async (next: StoreSnapshot) => {
     // Shown at once: until the main process answers, a status update would otherwise
     // re-render from the old store and throw a just-dragged node back for a moment.
+    const prev = store
     setStore(next)
-    const saved = await window.api.saveStore(next)
-    setStore(saved)
-    return saved
+    try {
+      const saved = await window.api.saveStore(next)
+      setStore(saved)
+      return saved
+    } catch (e) {
+      setStore(prev)
+      setError({ title: 'Не удалось сохранить изменения', text: errorText(e) })
+      return prev
+    }
   }
 
   /* ── Connecting ─────────────────────────────────────────── */
@@ -207,6 +225,8 @@ export function App() {
   // A group whose sessions are all gone (closed, or none connected) loses its tab.
   useEffect(() => {
     const empty = new Set(groups.filter((g) => !sessions.some((s) => s.groupId === g.id) && !pending.some((x) => x.groupId === g.id)).map((g) => g.id))
+    // Keep a tombstone only until every late connection belonging to the closed group has returned.
+    for (const id of closedGroups.current) if (!pending.some((x) => x.groupId === id)) closedGroups.current.delete(id)
     if (!empty.size) return
     setGroups((gs) => gs.filter((g) => !empty.has(g.id)))
     setTabs((t) => t.filter((k) => !(k.startsWith('g:') && empty.has(k.slice(2)))))
@@ -288,7 +308,7 @@ export function App() {
   useEffect(() => {
     const timers: ReturnType<typeof setTimeout>[] = []
     for (const s of sessions) {
-      if (!s.closed || s.reconnecting || reconnectingRef.current.has(s.sessionId)) continue
+      if (detached.has(s.sessionId) || !s.closed || s.reconnecting || reconnectingRef.current.has(s.sessionId)) continue
       const attempt = reconnectAttemptsRef.current.get(s.sessionId) ?? 0
       const delay = Math.min(30_000, 2_000 * 2 ** Math.min(attempt, 4))
       timers.push(setTimeout(() => {
@@ -297,7 +317,7 @@ export function App() {
       }, delay))
     }
     return () => timers.forEach(clearTimeout)
-  }, [sessions])
+  }, [sessions, detached])
 
   const closeSession = (id: string) => {
     reconnectAttemptsRef.current.delete(id)
@@ -311,6 +331,48 @@ export function App() {
     setGroup((g) => without(g, id))
   }
 
+  /** Reorganize existing panes; their session ids and SSH transports do not change. */
+  const mergeTabs = (sourceId: string, targetKey: string) => {
+    const target = sessions.find((s) => s.sessionId === targetKey)
+    const next = mergeSessionTabs(sessions, groups, tabs, sourceId, targetKey, {
+      id: newId(), title: target ? `${target.title} +` : 'Сессии'
+    })
+    if (!next) return
+    setSessions(next.sessions)
+    setGroups(next.groups)
+    setTabs(next.tabs)
+    setActiveTab(next.activeTab)
+    setActive(sourceId)
+    setLayout('tabs')
+    const workspace = store?.workspaces?.find((w) => w.id === next.groups.find((g) => g.id === next.groupId)?.workspaceId)
+    const liveHostIds = next.sessions.filter((s) => s.groupId === next.groupId).map((s) => s.hostId)
+    const desired = workspace && ensureHostMultiplicity(workspace.hostIds, liveHostIds)
+    if (workspace && desired && desired.length > workspace.hostIds.length && store) {
+      void save({ ...store, workspaces: store.workspaces?.map((w) => w.id === workspace.id ? { ...w, hostIds: desired } : w) })
+    }
+  }
+
+  const moveTabToWorkspace = (sessionId: string, w: Workspace, persist = true) => {
+    const source = sessions.find((s) => s.sessionId === sessionId)
+    if (!source || source.groupId || !tabs.includes(sessionId)) return
+    const open = groups.find((g) => g.workspaceId === w.id)
+    if (open) {
+      mergeTabs(sessionId, groupKey(open.id))
+    } else {
+      const g: SessionGroup = { id: newId(), title: w.name, workspaceId: w.id }
+      setGroups((gs) => [...gs, g])
+      setSessions((ss) => ss.map((s) => s.sessionId === sessionId ? { ...s, groupId: g.id } : s))
+      setTabs((ts) => ts.map((key) => key === sessionId ? groupKey(g.id) : key))
+      setActiveTab(groupKey(g.id))
+      setActive(sessionId)
+      setLayout('tabs')
+    }
+    if (persist && !open && store) {
+      const desired = ensureHostMultiplicity(w.hostIds, [source.hostId])
+      if (desired.length > w.hostIds.length) void save({ ...store, workspaces: (store.workspaces ?? []).map((item) => item.id === w.id ? { ...item, hostIds: desired } : item) })
+    }
+  }
+
   /** Closes a tab: one session, or every session of a group (asked first when there are several). */
   const closeTab = async (key: string) => {
     if (!key.startsWith('g:')) return closeSession(key)
@@ -320,7 +382,7 @@ export function App() {
     const live = members.filter((s) => !s.closed).length
     if (live > 1 && !(await ask(`Закрыть «${g.title}»: ${live} сессий?`, { ok: 'Закрыть', destructive: true }))) return
     closedGroups.current.add(g.id)
-    members.forEach((s) => window.api.close(s.sessionId))
+    members.forEach((s) => (reconnectAttemptsRef.current.delete(s.sessionId), window.api.close(s.sessionId)))
     const ids = new Set(members.map((s) => s.sessionId))
     setSessions((s) => s.filter((x) => !ids.has(x.sessionId)))
     setGroup((gr) => new Set([...gr].filter((id) => !ids.has(id))))
@@ -366,30 +428,39 @@ export function App() {
   }
 
   const persist = async (next: StoreSnapshot, ops: [string, string | null][]) => {
-    let s = await window.api.saveStore(next)
-    for (const [id, v] of ops) s = await window.api.setSecret(id, v)
-    setStore(s)
-    setEditing(null)
-    return s
+    const prev = store
+    try {
+      let s = await window.api.saveStore(next)
+      for (const [id, v] of ops) s = await window.api.setSecret(id, v)
+      setStore(s)
+      setEditing(null)
+      return s
+    } catch (e) {
+      setStore(prev)
+      setError({ title: 'Не удалось сохранить изменения', text: errorText(e) })
+      return null
+    }
   }
 
   const saveHost = async (host: Host, edits: SecretEdits) => {
     if (!store) return
     const { defaults, credentials, ops } = applyLogin(store, host.id, host.overrides, edits.login)
     if (edits.community !== undefined) ops.push([snmpSecretId(host.id), edits.community])
-    if (edits.vnc !== undefined) ops.push([remoteSecretId('vnc', host.id), edits.vnc])
-    if (edits.rdp !== undefined) ops.push([remoteSecretId('rdp', host.id), edits.rdp])
+    if (host.remote?.vnc === null || edits.vnc !== undefined) ops.push([remoteSecretId('vnc', host.id), host.remote?.vnc === null ? null : edits.vnc ?? null])
+    if (host.remote?.rdp === null || edits.rdp !== undefined) ops.push([remoteSecretId('rdp', host.id), host.remote?.rdp === null ? null : edits.rdp ?? null])
     if (store.secretIds.includes(`rdp-token:${host.id}`)) ops.push([`rdp-token:${host.id}`, null])
     const h = { ...host, overrides: defaults }
     const exists = store.hosts.some((x) => x.id === h.id)
-    await persist({ ...store, credentials, hosts: exists ? store.hosts.map((x) => (x.id === h.id ? h : x)) : [...store.hosts, h] }, ops)
-    window.api.monitorProbe([h.id])
+    const s = await persist({ ...store, credentials, hosts: exists ? store.hosts.map((x) => (x.id === h.id ? h : x)) : [...store.hosts, h] }, ops)
+    if (s) window.api.monitorProbe([h.id])
   }
 
   const saveFolder = async (folder: Folder, edits: SecretEdits, applyInside: boolean) => {
     if (!store) return
     const { defaults, credentials, ops } = applyLogin(store, folder.id, folder.defaults, edits.login)
     if (edits.community !== undefined) ops.push([snmpSecretId(folder.id), edits.community])
+    if (folder.remote?.vnc === null || edits.vnc !== undefined) ops.push([remoteSecretId('vnc', folder.id), folder.remote?.vnc === null ? null : edits.vnc ?? null])
+    if (folder.remote?.rdp === null || edits.rdp !== undefined) ops.push([remoteSecretId('rdp', folder.id), folder.remote?.rdp === null ? null : edits.rdp ?? null])
     const f = { ...folder, defaults }
     const exists = store.folders.some((x) => x.id === f.id)
     let next: StoreSnapshot = { ...store, credentials, folders: exists ? store.folders.map((x) => (x.id === f.id ? f : x)) : [...store.folders, f] }
@@ -401,7 +472,7 @@ export function App() {
       ops.push(...r.ops)
     }
     const s = await persist(next, ops)
-    window.api.monitorProbe(hostsInSubtree(s, f.id).map((h) => h.id))
+    if (s) window.api.monitorProbe(hostsInSubtree(s, f.id).map((h) => h.id))
   }
 
   const saveCredential = async (c: Credential, password: string | undefined) => {
@@ -416,8 +487,9 @@ export function App() {
     save({
       ...store,
       credentials: store.credentials.filter((x) => x.id !== c.id),
-      hosts: store.hosts.map((h) => ({ ...h, overrides: unset(h.overrides) })),
-      folders: store.folders.map((f) => ({ ...f, defaults: unset(f.defaults) }))
+      // A removed saved account must not remain selected in RDP cards.
+      hosts: store.hosts.map((h) => ({ ...h, overrides: unset(h.overrides), remote: h.remote?.rdp?.credentialId === c.id ? { ...h.remote, rdp: { ...h.remote.rdp, credentialId: undefined } } : h.remote })),
+      folders: store.folders.map((f) => ({ ...f, defaults: unset(f.defaults), remote: f.remote?.rdp?.credentialId === c.id ? { ...f.remote, rdp: { ...f.remote.rdp, credentialId: undefined } } : f.remote }))
     })
     setEditing(null)
   }
@@ -484,6 +556,25 @@ export function App() {
     if (hostIds.length) window.api.monitorProbe(hostIds)
   }
 
+  const scanVm = async (hostId: string) => {
+    setVmScanning((current) => new Set(current).add(hostId))
+    try { await window.api.vmScan(hostId) }
+    catch (e) { setError({ title: 'Не удалось обновить имя хоста', text: errorText(e) }) }
+    finally { setVmScanning((current) => { const next = new Set(current); next.delete(hostId); return next }) }
+  }
+
+  const saveBulkHosts = async (hostIds: string[], changes: BulkHostChanges) => {
+    if (!store) return
+    const ids = new Set(hostIds)
+    const ops: [string, string | null][] = []
+    for (const id of ids) {
+      if (changes.vncPassword !== undefined || changes.vncEnabled === false) ops.push([remoteSecretId('vnc', id), changes.vncEnabled === false ? null : changes.vncPassword || null])
+      if (changes.rdpPassword !== undefined || changes.rdpEnabled === false) ops.push([remoteSecretId('rdp', id), changes.rdpEnabled === false ? null : changes.rdpPassword || null])
+    }
+    const s = await persist({ ...store, hosts: store.hosts.map((h) => ids.has(h.id) ? applyBulkHostChanges(h, changes) : h) }, ops)
+    if (s) window.api.monitorProbe([...ids])
+  }
+
   /** Hosts and folders forget their own connection settings and take them from their folders. */
   const inheritSettings = async (hostIds: string[], folderIds: string[]) => {
     if (!store) return
@@ -491,16 +582,17 @@ export function App() {
     if (!sum.items) return setError({ title: 'Своих настроек нет', text: 'Выбранные хосты и папки уже берут всё из папок.' })
     if (!(await ask(`${sum.items} шт. забудут свои настройки (${describeOwn(sum.fields)}) и возьмут их из папок, в которых лежат. Продолжить?`, { ok: 'Продолжить' }))) return
     const r = inheritFromFolders(store, hostIds, folderIds)
-    await persist(r.store, r.ops)
-    window.api.monitorProbe(hostIds)
+    const s = await persist(r.store, r.ops)
+    if (s) window.api.monitorProbe(hostIds)
   }
 
-  const saveWorkspace = (w: Workspace, groupId?: string) => {
+  const saveWorkspace = (w: Workspace, groupId?: string, sessionId?: string) => {
     if (!store) return
     const list = store.workspaces ?? []
     save({ ...store, workspaces: list.some((x) => x.id === w.id) ? list.map((x) => (x.id === w.id ? w : x)) : [...list, w] })
     // A group saved as a workspace becomes that workspace's tab.
     if (groupId) setGroups((gs) => gs.map((g) => (g.id === groupId ? { ...g, title: w.name, workspaceId: w.id } : g)))
+    if (sessionId) moveTabToWorkspace(sessionId, w, false)
     setEditing(null)
   }
 
@@ -528,6 +620,13 @@ export function App() {
     return store && h ? hostTint(store, h) : 'blue'
   }
 
+  if (loadError) {
+    return (
+      <main className="content" style={{ padding: 24 }}>
+        <Banner title="Не удалось загрузить базу">{loadError}</Banner>
+      </main>
+    )
+  }
   if (!store) return null
 
   /** Opening a folder from anywhere (card, breadcrumb, sidebar) remembers where "Назад" returns to. */
@@ -685,11 +784,18 @@ export function App() {
             onBrowser={(id, address) => run(window.api.openInBrowser(id, address), 'Не удалось открыть браузер')}
             onWinbox={(id, address) => run(window.api.openWinbox(id, address), 'Не удалось запустить WinBox')}
             onVnc={(id, address) => run(window.api.openVnc(id, address), 'Не удалось открыть VNC')}
+            onTransfer={(id, address) => run(window.api.openTransfer(id, address), 'Не удалось открыть SFTP')}
             onRdp={(id, address) => run(window.api.openRdp(id, address), 'Не удалось открыть RDP')}
+            onForgetRdp={(id) => run(window.api.forgetRdpCredential(id), 'Не удалось удалить вход mstsc')}
+            onVmScan={(id) => void scanVm(id)}
+            vmScanning={vmScanning}
             onTools={openTools}
             onConnectMany={(ids) => connectMany(ids, `Выбранные: ${ids.length}`)}
             onAppearance={(folderIds, hostIds) => setEditing({ kind: 'appearance', folderIds, hostIds })}
             onMove={moveItems}
+            onReorder={(ids, target, after) => save(reorderHosts(store, ids, target, after))}
+            onListSettingsChange={(patch) => saveSettings({ ...store.settings, ...patch })}
+            onBulkEdit={(ids) => setEditing({ kind: 'bulk-hosts', hostIds: ids })}
             onInherit={inheritSettings}
             onNewWorkspace={(hostIds) => setEditing({ kind: 'workspace', workspace: null, hostIds })}
           />
@@ -701,6 +807,7 @@ export function App() {
             shown={screen === 'sessions'}
             sessions={attached}
             groups={groups}
+            workspaces={store.workspaces ?? []}
             tabs={tabs}
             pending={pending}
             detachedCount={detached.size}
@@ -721,10 +828,16 @@ export function App() {
             onReconnect={reconnect}
             onClose={closeSession}
             onCloseTab={closeTab}
+            onMergeTabs={mergeTabs}
+            onMoveToWorkspace={(sessionId, w) => moveTabToWorkspace(sessionId, w)}
+            onNewWorkspaceFromSession={(sessionId) => {
+              const s = sessions.find((x) => x.sessionId === sessionId)
+              if (s) setEditing({ kind: 'workspace', workspace: null, hostIds: [s.hostId], sessionId })
+            }}
             onCloseDead={(ids) => ids.forEach(closeSession)}
             onSaveWorkspace={(groupId) => {
               const g = groups.find((x) => x.id === groupId)
-              const hostIds = [...new Set(sessions.filter((s) => s.groupId === groupId).map((s) => s.hostId))]
+              const hostIds = sessions.filter((s) => s.groupId === groupId).map((s) => s.hostId)
               setEditing({ kind: 'workspace', workspace: null, hostIds, name: g?.title, groupId })
             }}
             onGoHosts={() => setScreen('hosts')}
@@ -742,6 +855,7 @@ export function App() {
             onBrowser={(id, address) => run(window.api.openInBrowser(id, address), 'Не удалось открыть браузер')}
             onWinbox={(id, address) => run(window.api.openWinbox(id, address), 'Не удалось запустить WinBox')}
             onVnc={(id, address) => run(window.api.openVnc(id, address), 'Не удалось открыть VNC')}
+            onTransfer={(id, address) => run(window.api.openTransfer(id, address), 'Не удалось открыть SFTP')}
             onRdp={(id, address) => run(window.api.openRdp(id, address), 'Не удалось открыть RDP')}
             onTools={openTools}
             onEditHost={(id) => setEditing({ kind: 'host', host: store.hosts.find((h) => h.id === id) ?? null })}
@@ -767,6 +881,7 @@ export function App() {
       {editing?.kind === 'host' && (
         <HostSheet store={store} host={editing.host} defaultFolderId={editing.folderId !== undefined ? editing.folderId : folderId} onCancel={() => setEditing(null)} onSave={saveHost} onDelete={deleteHost} />
       )}
+      {editing?.kind === 'bulk-hosts' && <BulkHostSheet store={store} hostIds={editing.hostIds} onCancel={() => setEditing(null)} onApply={(changes) => void saveBulkHosts(editing.hostIds, changes)} />}
       {editing?.kind === 'folder' && (
         <FolderSheet store={store} folder={editing.folder} defaultParentId={editing.parentId} onCancel={() => setEditing(null)} onSave={saveFolder} onDelete={deleteFolder} />
       )}
@@ -785,7 +900,7 @@ export function App() {
           initialHostIds={editing.hostIds}
           initialName={editing.name}
           onCancel={() => setEditing(null)}
-          onSave={(w) => saveWorkspace(w, editing.groupId)}
+          onSave={(w) => saveWorkspace(w, editing.groupId, editing.sessionId)}
           onDelete={deleteWorkspace}
         />
       )}
@@ -793,7 +908,7 @@ export function App() {
         <CredentialSheet
           store={store}
           credential={editing.credential}
-          usedBy={editing.credential ? store.hosts.filter((h) => h.overrides.credentialId === editing.credential!.id).length + store.folders.filter((f) => f.defaults.credentialId === editing.credential!.id).length : 0}
+          usedBy={editing.credential ? store.hosts.filter((h) => h.overrides.credentialId === editing.credential!.id || h.remote?.rdp?.credentialId === editing.credential!.id).length + store.folders.filter((f) => f.defaults.credentialId === editing.credential!.id || f.remote?.rdp?.credentialId === editing.credential!.id).length : 0}
           onCancel={() => setEditing(null)}
           onSave={saveCredential}
           onDelete={deleteCredential}

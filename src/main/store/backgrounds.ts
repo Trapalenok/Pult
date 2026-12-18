@@ -60,8 +60,12 @@ export function restoreBackgrounds(files: Record<string, unknown> | undefined): 
   if (!files) return
   mkdirSync(dir(), { recursive: true })
   for (const [f, b64] of Object.entries(files)) {
+    if (!NAME.test(f) || typeof b64 !== 'string') continue
     const p = join(dir(), f)
-    if (NAME.test(f) && typeof b64 === 'string' && !existsSync(p)) writeFileSync(p, Buffer.from(b64, 'base64'))
+    if (existsSync(p)) continue
+    const data = Buffer.from(b64, 'base64')
+    if (data.length > MAX_BYTES) continue
+    writeFileSync(p, data)
   }
 }
 

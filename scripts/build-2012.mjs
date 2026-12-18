@@ -27,7 +27,7 @@ function run(cmd, args) {
 mkdirSync(stage, { recursive: true })
 for (const p of ['src', 'build', 'legacy-2012', 'out', 'dist']) rmSync(join(stage, p), { recursive: true, force: true })
 for (const p of ['src', 'build', 'legacy-2012']) cpSync(join(root, p), join(stage, p), { recursive: true })
-for (const f of ['tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json', 'package-lock.json', 'LICENSE']) copyFileSync(join(root, f), join(stage, f))
+for (const f of ['tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json', 'LICENSE']) copyFileSync(join(root, f), join(stage, f))
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
 pkg.scripts = {}
@@ -42,8 +42,9 @@ pkg.build = {
 }
 writeFileSync(join(stage, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
 
-// The root lock pins everything; npm only swaps Electron for 22.
-run('npm', ['install', '--no-audit', '--no-fund'])
+// The legacy lock pins Electron 22 and its own dependency tree.
+copyFileSync(join(root, 'legacy-2012', 'package-lock.json'), join(stage, 'package-lock.json'))
+run('npm', ['ci', '--no-audit', '--no-fund'])
 run('npx', ['electron-vite', 'build', '--config', 'legacy-2012/electron.vite.config.ts'])
 const extra = process.argv.slice(2)
 // A locally recovered Electron folder can still contain the previous edition's renamed executable

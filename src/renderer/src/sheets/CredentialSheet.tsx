@@ -24,7 +24,7 @@ export function CredentialSheet({ store, credential, usedBy, onCancel, onSave, o
       doneDisabled={!valid}
       doneLabel={credential ? 'Готово' : 'Сохранить'}
     >
-      <Group footer="Учётку можно выбрать в любом хосте или папке. Пароль поменяется сразу везде, где она выбрана.">
+      <Group footer="Учётку можно выбрать для SSH в хосте или папке и для RDP в карточке хоста. Пароль поменяется сразу везде, где она выбрана.">
         <Row label="Название">
           <Field autoFocus value={draft.name} placeholder={draft.username || 'Сетевики (AD)'} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
         </Row>

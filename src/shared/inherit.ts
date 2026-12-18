@@ -1,6 +1,6 @@
-import { snmpSecretId, type AppSettings, type ConnectionDefaults, type Credential, type EffectiveSettings, type Folder, type Host } from './types'
+import { remoteSecretId, snmpSecretId, type ConnectionDefaults, type Credential, type EffectiveSettings, type Folder, type Host, type RemoteSettings } from './types'
 
-const BASE: EffectiveSettings = { port: 22, algoProfile: 'compat', webUrl: 'https://{address}', winbox: false, ping: true, snmp: false, jump: true }
+const BASE: EffectiveSettings = { port: 22, algoProfile: 'compat', webUrl: 'https://{address}', winbox: false, ping: true, snmp: false }
 
 /** Folder chain from the root down to the host's folder. Guards against cycles. */
 export function folderChain(folders: Folder[], folderId: string | null): Folder[] {
@@ -24,6 +24,24 @@ function defined(d: ConnectionDefaults): ConnectionDefaults {
 export function effectiveSettings(folders: Folder[], host: Host): EffectiveSettings {
   const layers = [...folderChain(folders, host.folderId).map((f) => f.defaults), host.overrides]
   return layers.reduce<EffectiveSettings>((acc, d) => ({ ...acc, ...defined(d) }), { ...BASE })
+}
+
+/** The nearest folder or host setting wins independently for VNC and RDP. null disables it. */
+export function effectiveRemote(folders: Folder[], host: Host): RemoteSettings {
+  const result: RemoteSettings = {}
+  for (const remote of [...folderChain(folders, host.folderId).map((f) => f.remote), host.remote]) {
+    if (remote?.vnc !== undefined) result.vnc = remote.vnc
+    if (remote?.rdp !== undefined) result.rdp = remote.rdp
+  }
+  return result
+}
+
+/** Password from this host or its nearest parent folder; saved accounts take precedence at use time. */
+export function remotePasswordOwner(folders: Folder[], host: Host, protocol: 'vnc' | 'rdp', secretIds: Iterable<string>): string | undefined {
+  if (!effectiveRemote(folders, host)[protocol]) return undefined
+  const has = new Set(secretIds)
+  return [host.id, ...folderChain(folders, host.folderId).reverse().map((f) => f.id)]
+    .find((id) => has.has(remoteSecretId(protocol, id)))
 }
 
 export function renderUrl(template: string, host: Host, s: EffectiveSettings): string {
@@ -92,33 +110,31 @@ export function snmpCommunityOwner(folders: Folder[], host: Host, secretIds: Ite
   return levels(folders, host).find((l) => has.has(snmpSecretId(l.id)))?.id
 }
 
-/** Whether this host's SSH, web and WinBox go through the jump host. */
-export function usesJump(settings: AppSettings | undefined, s: EffectiveSettings, host: Host): boolean {
-  const j = settings?.jump
-  return !!(j?.enabled && j.address && s.jump && host.address !== j.address)
-}
-
 /** Settings a host or folder can take from above or set itself (icon and colour aside). */
-export type InheritField = 'login' | 'port' | 'algoProfile' | 'jump' | 'ping' | 'snmp' | 'webUrl' | 'winbox'
+export type InheritField = 'login' | 'port' | 'algoProfile' | 'ping' | 'snmp' | 'webUrl' | 'winbox' | 'vnc' | 'rdp'
 
 export const INHERIT_LABEL: Record<InheritField, string> = {
   login: 'логин и пароль',
   port: 'порт',
   algoProfile: 'алгоритмы',
-  jump: 'jump-host',
   ping: 'ping',
   snmp: 'SNMP',
   webUrl: 'веб-адрес',
-  winbox: 'WinBox'
+  winbox: 'WinBox',
+  vnc: 'VNC',
+  rdp: 'RDP'
 }
 
 /** What this level sets itself instead of taking it from its folders. */
-export function ownFields(id: string, d: ConnectionDefaults, secretIds: Iterable<string>): InheritField[] {
+export function ownFields(id: string, d: ConnectionDefaults, secretIds: Iterable<string>, remote?: RemoteSettings): InheritField[] {
   const has = new Set(secretIds)
   const out: InheritField[] = []
   if (d.credentialId || d.username || has.has(id)) out.push('login')
-  for (const k of ['port', 'algoProfile', 'jump', 'ping', 'snmp', 'webUrl', 'winbox'] as const) {
+  for (const k of ['port', 'algoProfile', 'ping', 'snmp', 'webUrl', 'winbox'] as const) {
     if (d[k] !== undefined && d[k] !== '') out.push(k)
+  }
+  for (const protocol of ['vnc', 'rdp'] as const) {
+    if (remote?.[protocol] !== undefined || has.has(remoteSecretId(protocol, id))) out.push(protocol)
   }
   return out
 }
@@ -130,7 +146,7 @@ export function dropOwn(d: ConnectionDefaults, fields: InheritField[]): Connecti
     if (f === 'login') {
       delete next.credentialId
       delete next.username
-    } else delete next[f]
+    } else if (f !== 'vnc' && f !== 'rdp') delete next[f]
   }
   return next
 }

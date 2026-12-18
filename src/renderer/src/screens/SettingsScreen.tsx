@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { JUMP_DEFAULT_PORT, type AlgoProfile, type AppSettings, type Credential, type Folder, type ImportMode, type ImportPreview, type JumpHost, type JumpKind, type StoreSnapshot } from '@shared/types'
+import { type AlgoProfile, type AppSettings, type Credential, type Folder, type ImportMode, type ImportPreview, type StoreSnapshot } from '@shared/types'
 import { Button, Field, Group, Row, Segmented, Select, Toggle } from '../design/components'
 import { DESIGN_SYSTEMS, designOf, themeById, themesFor } from '../design/themes'
 import { TintPicker } from '../sheets/fields'
@@ -63,11 +63,18 @@ export function SettingsScreen({ settings, credentials, folders, onChange, onOpe
   onOpenCredentials(): void
   onImported(s: StoreSnapshot): void
 }) {
+  const [vmBatch, setVmBatch] = useState('')
+  const [vmBatchRunning, setVmBatchRunning] = useState(false)
+  const scanAllVm = async () => {
+    setVmBatchRunning(true)
+    setVmBatch('Проверка имён…')
+    try {
+      const result = await window.api.vmScanAll()
+      setVmBatch(`Проверено хостов: ${result.total}${result.failed ? ` · ошибок: ${result.failed}` : ''}`)
+    } catch (e) { setVmBatch(errorText(e)) }
+    finally { setVmBatchRunning(false) }
+  }
   const set = <K extends keyof AppSettings>(k: K, v: AppSettings[K]) => onChange({ ...settings, [k]: v })
-  const jump = settings.jump ?? {}
-  const setJump = (p: Partial<JumpHost>) => set('jump', { ...jump, ...p })
-  const jumpKind: JumpKind = jump.kind ?? 'ssh'
-  const socks = jumpKind === 'socks5'
   const ds = designOf(settings)
   const current = themeById(settings.theme, ds)
   return (
@@ -77,74 +84,6 @@ export function SettingsScreen({ settings, credentials, folders, onChange, onOpe
         <div className="screen__head">
           <h1>Настройки</h1>
         </div>
-
-        <Group
-          header="Jump-host"
-          footer={
-            (socks
-              ? 'Все хосты, и уже созданные, и новые, подключаются через SOCKS5-прокси: вы → прокси → коммутатор. Через него идут SSH, веб-морда, WinBox и проверка портов в Инструментах. SNMP через SOCKS5 не проходит и идёт напрямую с этого компьютера. Папке или хосту можно выключить «Через jump-host», тогда они подключаются напрямую.'
-              : 'Все хосты, и уже созданные, и новые, подключаются через этот сервер: вы → мастер-кей → коммутатор. На сервере нужен OpenSSH с AllowTcpForwarding yes. Веб-морда и WinBox тоже идут через него. SNMP идёт напрямую с этого компьютера. Папке или хосту можно выключить «Через jump-host», тогда они подключаются напрямую.') +
-            (jump.pingVia
-              ? ` Пинг через ${socks ? 'прокси' : 'jump-host'}: ICMP через ${socks ? 'SOCKS5' : 'SSH-туннель'} не проходит, поэтому ${socks ? 'прокси' : 'мастер-кей'} открывает TCP-подключение к SSH-порту хоста (обычно 22) и сразу закрывает его. Время включает путь до ${socks ? 'прокси' : 'мастер-кея'} и дальше до хоста. Ответ «порт закрыт» тоже значит «хост жив». Если SSH-порт хоста закрыт фильтром, будет «нет ответа», даже если обычный ping проходит.`
-              : ' Пинг сейчас идёт напрямую с этого компьютера (обычный ICMP).')
-          }
-        >
-          <Row label="Включён" icon="shield" tint="purple">
-            <Toggle checked={!!jump.enabled} onChange={(enabled) => setJump({ enabled })} label="Jump-host" />
-          </Row>
-          {jump.enabled && (
-            <>
-              <Row label="Тип">
-                <Segmented<JumpKind>
-                  size="sm"
-                  value={jumpKind}
-                  onChange={(kind) => setJump({ kind })}
-                  options={[
-                    { value: 'ssh', label: 'SSH (мастер-кей)' },
-                    { value: 'socks5', label: 'SOCKS5-прокси' }
-                  ]}
-                />
-              </Row>
-              <Row label="Адрес">
-                <Field value={jump.address ?? ''} placeholder={socks ? '10.0.0.5 или proxy.corp.local' : '10.0.0.5 или masterkey.corp.local'} onChange={(e) => setJump({ address: e.target.value.trim() || undefined })} />
-              </Row>
-              <Row label="Порт">
-                <Field inputMode="numeric" value={jump.port ?? ''} placeholder={String(JUMP_DEFAULT_PORT[jumpKind])} onChange={(e) => setJump({ port: Number(e.target.value.replace(/\D/g, '')) || undefined })} />
-              </Row>
-              <Row label={socks ? 'Логин и пароль' : 'Учётка'} icon="key" tint="indigo">
-                {credentials.length ? (
-                  <Select<string>
-                    value={jump.credentialId ?? ''}
-                    onChange={(v) => setJump({ credentialId: v || undefined })}
-                    options={[{ value: '', label: socks ? 'Без авторизации' : 'Выберите учётку' }, ...credentials.map((c) => ({ value: c.id, label: c.name.includes(c.username) ? c.name : `${c.name} (${c.username})` }))]}
-                  />
-                ) : (
-                  <Button variant="plain" size="sm" onClick={onOpenCredentials}>Добавить в «Учётных данных»</Button>
-                )}
-              </Row>
-              <Row label="Пинг" icon="activity" tint="green">
-                <Segmented<'direct' | 'jump'>
-                  size="sm"
-                  value={jump.pingVia ? 'jump' : 'direct'}
-                  onChange={(v) => setJump({ pingVia: v === 'jump' })}
-                  options={[
-                    { value: 'direct', label: 'Напрямую (ICMP)' },
-                    { value: 'jump', label: socks ? 'Через прокси (TCP)' : 'Через jump-host (TCP)' }
-                  ]}
-                />
-              </Row>
-              {!socks && (
-                <Row label="Алгоритмы">
-                  <Select<AlgoProfile>
-                    value={jump.algoProfile ?? 'compat'}
-                    onChange={(v) => setJump({ algoProfile: v })}
-                    options={(['compat', 'modern', 'legacy'] as AlgoProfile[]).map((a) => ({ value: a, label: ALGO_LABEL[a] }))}
-                  />
-                </Row>
-              )}
-            </>
-          )}
-        </Group>
 
         <Group header="Дизайн-система" footer="Ferrum и Shellwise меняют только вид: хосты, папки, сессии и настройки остаются прежними. У каждой системы свои темы.">
           <Row label="Оформление">
@@ -210,7 +149,7 @@ export function SettingsScreen({ settings, credentials, folders, onChange, onOpe
           </Row>
         </Group>
 
-        <Group header="Мониторинг" footer={`Ping и SNMP опрашивают все хосты, где они включены. SSH-сессии и VTY-линии при этом не используются.${jump.enabled ? (jump.pingVia ? ' Пинг идёт через jump-host как TCP-проверка SSH-порта, SNMP — напрямую с этого компьютера.' : ' Опрос идёт напрямую с этого компьютера, не через jump-host.') : ''}`}>
+        <Group header="Мониторинг" footer="Ping и SNMP опрашивают все хосты, где они включены. SSH-сессии и VTY-линии при этом не используются.">
           <Row label="Интервал проверки" icon="activity" tint="green">
             <Select<string>
               value={String(settings.monitorInterval ?? 30)}
@@ -220,12 +159,21 @@ export function SettingsScreen({ settings, credentials, folders, onChange, onOpe
           </Row>
         </Group>
 
-        <Group header="WinBox" footer="WinBox открывается сразу с логином и паролем учётки хоста. Пароль при этом виден в командной строке процесса в диспетчере задач. Если выключить, WinBox откроется только с адресом и логином.">
+        <Group header="Имена хостов и расположение VM" footer="Пока Pult открыт, проверяет хосты с выбранным типом определения имени. Результат сохраняется в локальной базе; отдельный хост можно обновить вручную из списка.">
+          <Row label="Автоматическая проверка" icon="activity" tint="blue">
+            <Select<string> value={String(settings.vmIntervalMinutes ?? 0)} onChange={(v) => set('vmIntervalMinutes', Number(v))} options={[{ value: '0', label: 'Выключена' }, ...[5, 15, 30, 60, 120, 360].map((m) => ({ value: String(m), label: m < 60 ? `${m} мин` : `${m / 60} ч` }))]} />
+          </Row>
+          <Row label="Проверить сейчас" detail={vmBatch}>
+            <Button variant="tinted" size="sm" disabled={vmBatchRunning} onClick={() => void scanAllVm()}>{vmBatchRunning ? 'Проверка…' : 'Все хосты'}</Button>
+          </Row>
+        </Group>
+
+        <Group header="WinBox" footer="По умолчанию передаются адрес и логин. Если включить передачу пароля, он будет виден в командной строке процесса WinBox.">
           <Row label="Путь к winbox64.exe" icon="winbox" tint="teal">
             <Field value={settings.winboxPath ?? ''} placeholder="C:\Program Files\MikroTik\winbox64.exe" onChange={(e) => set('winboxPath', e.target.value || undefined)} />
           </Row>
           <Row label="Передавать пароль">
-            <Toggle checked={settings.winboxPassPassword !== false} onChange={(v) => set('winboxPassPassword', v)} label="Передавать пароль" />
+            <Toggle checked={settings.winboxPassPassword === true} onChange={(v) => set('winboxPassPassword', v)} label="Передавать пароль" />
           </Row>
         </Group>
 
@@ -293,8 +241,10 @@ function ConfigTransfer({ onImported }: { onImported(s: StoreSnapshot): void }) 
     act(async () => {
       if (!preview) return
       if (preview.hasSecrets && !importPass) throw new Error('Введите пароль файла, заданный при экспорте.')
-      if (mode === 'replace' && !(await ask('Заменить всю текущую базу содержимым файла? Хосты, папки, учётки и карта, которых нет в файле, будут удалены.', { ok: 'Заменить', destructive: true }))) return
-      const s = await window.api.importApply(preview.token, mode, preview.hasSecrets && importPass ? importPass : undefined)
+      if (mode === 'replace' && !(await ask('Заменить базу? Локальные пароли будут заменены паролями из файла. Если их нет, они будут удалены. Хосты, папки, учётки и карта, которых нет в файле, будут удалены.', { ok: 'Заменить', destructive: true }))) return
+      const trustKeys = preview.protectedMetadata && preview.counts.knownHosts > 0 &&
+        await ask(`Доверять ключам серверов из файла (${preview.counts.knownHosts})? При отказе импорт продолжится без добавления ключей.`, { ok: 'Доверять' })
+      const s = await window.api.importApply(preview.token, mode, preview.hasSecrets && importPass ? importPass : undefined, trustKeys)
       onImported(s)
       const f = preview.fresh
       setNote({
@@ -305,6 +255,7 @@ function ConfigTransfer({ onImported }: { onImported(s: StoreSnapshot): void }) 
             : 'База заменена содержимым файла.'
       })
       setPreview(null)
+      setImportPass('')
     })
 
   const c = preview?.counts
@@ -349,6 +300,8 @@ function ConfigTransfer({ onImported }: { onImported(s: StoreSnapshot): void }) 
           <Row label="Папки" detail={`${c.folders}, новых ${preview.fresh.folders}`} />
           <Row label="Учётные данные" detail={`${c.credentials}, новых ${preview.fresh.credentials}`} />
           <Row label="Листы карты" detail={`${c.maps}, новых ${preview.fresh.maps}`} />
+          {!preview.protectedMetadata && <Row label="Без проверки целостности" detail="Импортируйте только доверенный файл. Ключи серверов из него не добавляются." />}
+          {mode === 'replace' && preview.changedAddresses.length > 0 && <Row label="Смена адресов" detail={preview.changedAddresses.join(', ')} />}
           <Row label="Пароли и community" detail={preview.hasSecrets ? 'зашифрованный блок включён' : 'нет в файле'} />
           {preview.hasSecrets && (
             <Row label="Пароль файла">
@@ -364,7 +317,7 @@ function ConfigTransfer({ onImported }: { onImported(s: StoreSnapshot): void }) 
             />
           </Row>
           <Row label="">
-            <Button variant="plain" size="sm" disabled={busy} onClick={() => setPreview(null)}>Отмена</Button>
+            <Button variant="plain" size="sm" disabled={busy} onClick={() => (setPreview(null), setImportPass(''))}>Отмена</Button>
             <Button size="sm" disabled={busy || (preview.hasSecrets && !importPass)} onClick={apply}>Импортировать</Button>
           </Row>
         </Group>

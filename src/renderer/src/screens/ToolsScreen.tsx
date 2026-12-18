@@ -28,7 +28,7 @@ export function ToolsScreen({ store, target }: Props) {
     ping: <PingPanel hosts={hosts} target={target} />,
     trace: <TracePanel hosts={hosts} target={target} />,
     dns: <DnsPanel hosts={hosts} target={target} />,
-    ports: <PortsPanel hosts={hosts} target={target} jump={!!(store.settings?.jump?.enabled && store.settings.jump.address)} />,
+    ports: <PortsPanel hosts={hosts} target={target} />,
     sweep: <SweepPanel hosts={hosts} target={target} />
   }
   return (
@@ -147,8 +147,21 @@ function TargetInput({ value, onChange, placeholder = 'Адрес или имя 
   return <input className="tl-input mono" value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} list={list ? 'tl-hosts' : undefined} spellCheck={false} />
 }
 
+const clamp = (v: number, min: number, max: number) => (Number.isFinite(v) ? Math.min(max, Math.max(min, Math.round(v))) : min)
+
 function NumberInput({ value, onChange, min, max, step }: { value: number; onChange(v: number): void; min: number; max: number; step?: number }) {
-  return <input className="tl-input tl-input--num" type="number" value={value} min={min} max={max} step={step} onChange={(e) => onChange(Number(e.target.value))} />
+  return (
+    <input
+      className="tl-input tl-input--num"
+      type="number"
+      value={Number.isFinite(value) ? value : ''}
+      min={min}
+      max={max}
+      step={step}
+      onChange={(e) => onChange(e.target.value === '' ? Number.NaN : Number(e.target.value))}
+      onBlur={() => onChange(clamp(value, min, max))}
+    />
+  )
 }
 
 function Choice<T extends string | number>({ value, options, onChange }: { value: T; options: { value: T; label: string }[]; onChange(v: T): void }) {
@@ -177,13 +190,21 @@ function RunButton({ running, disabled, onStop, label = 'Запустить' }: 
 
 function CopyButton({ text }: { text: () => string }) {
   const [done, setDone] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (timerRef.current) clearTimeout(timerRef.current) }, [])
   return (
     <Button
       type="button"
       variant="plain"
       size="sm"
       icon={done ? 'check' : undefined}
-      onClick={() => navigator.clipboard.writeText(text()).then(() => (setDone(true), setTimeout(() => setDone(false), 1200)))}
+      onClick={() =>
+        void navigator.clipboard.writeText(text()).then(() => {
+          setDone(true)
+          if (timerRef.current) clearTimeout(timerRef.current)
+          timerRef.current = setTimeout(() => setDone(false), 1200)
+        }, () => {})
+      }
     >
       {done ? 'Скопировано' : 'Копировать'}
     </Button>
@@ -246,8 +267,10 @@ function PingPanel({ hosts, target }: { hosts: HostIndex; target: ToolsTarget | 
   const st = useMemo(() => pingStats(echoes), [echoes])
   const start = () => {
     const t = hosts.resolve(addr)
-    setEchoes([]), setError(null), setRan(t)
-    run.start('ping', { target: t, count, intervalMs: interval, timeoutMs: timeout, size })
+    const tm = clamp(timeout, 100, 10000)
+    const sz = clamp(size, 0, 65500)
+    setTimeoutMs(tm), setSize(sz), setEchoes([]), setError(null), setRan(t)
+    run.start('ping', { target: t, count, intervalMs: interval, timeoutMs: tm, size: sz })
   }
   const label = ran + (hosts.nameOf(ran) ? ` (${hosts.nameOf(ran)})` : '')
 
@@ -369,8 +392,10 @@ function TracePanel({ hosts, target }: { hosts: HostIndex; target: ToolsTarget |
   })
   useTarget(target, setAddr)
   const start = () => {
-    setRows([]), setInfo([]), setError(null)
-    run.start('trace', { target: hosts.resolve(addr), maxHops, timeoutMs: timeout, resolve })
+    const hops = clamp(maxHops, 1, 64)
+    const tm = clamp(timeout, 100, 10000)
+    setMaxHops(hops), setTimeoutMs(tm), setRows([]), setInfo([]), setError(null)
+    run.start('trace', { target: hosts.resolve(addr), maxHops: hops, timeoutMs: tm, resolve })
   }
   const text = () =>
     [...info.slice(0, 2), ...rows.map((r) => `${String(r.hop).padStart(3)}  ${r.rtts.map((v) => (v === null ? '*' : ms(v)).padStart(8)).join(' ')}  ${r.address ?? 'нет ответа'}${r.name ? ` (${r.name})` : ''}`)].join('\n')
@@ -465,7 +490,7 @@ function DnsPanel({ hosts, target }: { hosts: HostIndex; target: ToolsTarget | n
   const ask = () => {
     setBusy(true), setError(null)
     window.api
-      .dnsQuery({ name: hosts.resolve(name), type, server: type === 'SYSTEM' ? undefined : server })
+      .dnsQuery({ name: hosts.resolve(name), type, server: type === 'SYSTEM' ? undefined : server.trim() || undefined })
       .then((r) => setResults((all) => [r, ...all].slice(0, 30)))
       .catch((e) => setError(errorText(e)))
       .finally(() => setBusy(false))
@@ -533,11 +558,10 @@ const PORT_PRESETS = [
 const STATE_LABEL: Record<PortState, string> = { open: 'открыт', closed: 'закрыт', filtered: 'нет ответа' }
 const STATE_TINT = { open: 'green', closed: 'gray', filtered: 'orange' } as const
 
-function PortsPanel({ hosts, target, jump }: { hosts: HostIndex; target: ToolsTarget | null; jump: boolean }) {
+function PortsPanel({ hosts, target }: { hosts: HostIndex; target: ToolsTarget | null }) {
   const [addr, setAddr] = useState('')
   const [ports, setPorts] = useState(PORT_PRESETS[0].ports)
   const [timeout, setTimeoutMs] = useState(1500)
-  const [viaJump, setViaJump] = useState(false)
   const [onlyOpen, setOnlyOpen] = useState(false)
   const [res, setRes] = useState<Map<number, { state: PortState; ms?: number }>>(new Map())
   const [prog, setProg] = useState({ done: 0, total: 0 })
@@ -551,8 +575,9 @@ function PortsPanel({ hosts, target, jump }: { hosts: HostIndex; target: ToolsTa
   useTarget(target, setAddr)
   const start = () => {
     const t = hosts.resolve(addr)
-    setRes(new Map()), setProg({ done: 0, total: 0 }), setError(null), setRan(t)
-    run.start('ports', { target: t, ports, timeoutMs: timeout, viaJump: jump && viaJump })
+    const tm = clamp(timeout, 100, 10000)
+    setTimeoutMs(tm), setRes(new Map()), setProg({ done: 0, total: 0 }), setError(null), setRan(t)
+    run.start('ports', { target: t, ports, timeoutMs: tm })
   }
   const rows = [...res.entries()].sort((a, b) => a[0] - b[0]).filter(([, r]) => !onlyOpen || r.state === 'open')
   const count = (s: PortState) => [...res.values()].filter((r) => r.state === s).length
@@ -569,13 +594,6 @@ function PortsPanel({ hosts, target, jump }: { hosts: HostIndex; target: ToolsTa
         <Field label="Таймаут, мс">
           <NumberInput value={timeout} onChange={setTimeoutMs} min={100} max={10000} step={100} />
         </Field>
-        {jump && (
-          <Field label="Через jump-host">
-            <span className="tl-toggle">
-              <Toggle checked={viaJump} onChange={setViaJump} label="Проверять с jump-host" />
-            </span>
-          </Field>
-        )}
         <RunButton running={run.running} disabled={!addr.trim() || !ports.trim()} onStop={run.stop} label="Проверить" />
       </Form>
       <div className="tl-chips">
@@ -626,7 +644,6 @@ function PortsPanel({ hosts, target, jump }: { hosts: HostIndex; target: ToolsTa
               ))}
             </tbody>
           </table>
-          {viaJump && jump && <p className="tl-note">Проверка шла с jump-host: «открыт» значит, что jump-host или прокси смог подключиться к порту.</p>}
         </>
       )}
     </>
@@ -649,8 +666,9 @@ function SweepPanel({ hosts, target }: { hosts: HostIndex; target: ToolsTarget |
   })
   useTarget(target, setRange, subnetOf)
   const start = () => {
-    setAlive([]), setProg({ done: 0, total: 0 }), setError(null)
-    run.start('sweep', { range, timeoutMs: timeout })
+    const tm = clamp(timeout, 100, 5000)
+    setTimeoutMs(tm), setAlive([]), setProg({ done: 0, total: 0 }), setError(null)
+    run.start('sweep', { range, timeoutMs: tm })
   }
   const sorted = alive
     .slice()

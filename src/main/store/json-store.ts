@@ -1,7 +1,7 @@
 import { app, safeStorage } from 'electron'
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'fs'
 import { join } from 'path'
-import type { Store, StoreSnapshot } from '@shared/types'
+import type { Host, Store, StoreSnapshot, VmPlacement } from '@shared/types'
 import { cleanHostLldp, retainLldpBindings, type LldpSnapshot } from '@shared/lldp'
 
 // A JSON file in userData: one per Windows account, never synced anywhere.
@@ -47,19 +47,103 @@ const SAMPLE: OnDisk = {
 
 let disk: OnDisk
 
+/** Old installations may still contain jump-host settings; the removed feature must not be re-exported. */
+function withoutLegacyJump<T extends object>(value: T): T {
+  if (!('jump' in value)) return value
+  const { jump: _jump, ...rest } = value
+  return rest as T
+}
+
+function vmDescription(placement: VmPlacement): string {
+  return `${placement.hostName}${placement.hostIp ? ` (${placement.hostIp})` : ''}`
+}
+
+function replaceVmDescription(description: string | undefined, previous: string | undefined, next: string): string {
+  const rest = (description ?? '').split(/\r?\n/).filter((line) => line.trim() && line.trim() !== previous).join('\n')
+  return [next, rest].filter(Boolean).join('\n')
+}
+
+/** Saved placements gain the current description format before another network check. */
+function ensureVmFields(host: Host): Host {
+  const vm = host.vm
+  if (!vm?.placement || vm.kind.endsWith('-host')) return host
+  const placement = vm.placement
+  const managedDescription = vmDescription(placement)
+  if (vm.managedDescription === managedDescription) return host
+  return {
+    ...host,
+    name: placement.vmName?.trim() || host.name,
+    description: replaceVmDescription(host.description, vm.managedDescription, managedDescription),
+    vm: { ...vm, managedDescription }
+  }
+}
+
 function read(): OnDisk {
   if (!disk) {
-    const loaded = existsSync(file()) ? JSON.parse(readFileSync(file(), 'utf8')) : JSON.parse(JSON.stringify(SAMPLE))
+    let loaded: Partial<OnDisk> = {}
+    if (existsSync(file())) {
+      try {
+        const parsed: unknown = JSON.parse(readFileSync(file(), 'utf8'))
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('формат базы')
+        loaded = parsed as Partial<OnDisk>
+        if (!Array.isArray(loaded.hosts) || !Array.isArray(loaded.folders) ||
+          loaded.hosts.some(h => !h || !h.overrides || typeof h.overrides !== 'object') ||
+          loaded.folders.some(f => !f || !f.defaults || typeof f.defaults !== 'object') ||
+          [loaded.credentials, loaded.maps, loaded.workspaces].some(v => v !== undefined && !Array.isArray(v)) ||
+          [loaded.knownHosts, loaded.secrets, loaded.settings].some(v => v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v)))) {
+          throw new Error('структура базы')
+        }
+      } catch {
+        throw new Error(`Не удалось прочитать ${file()}. Проверьте права доступа и целостность файла. Сохраните его копию перед восстановлением из резервной копии ${file()}.bak.`)
+      }
+    } else {
+      loaded = JSON.parse(JSON.stringify(SAMPLE))
+    }
     // Files from older versions lack the newer collections.
-    disk = { credentials: [], maps: [], workspaces: [], secrets: {}, knownHosts: {}, ...loaded }
-    disk.hosts = cleanHostLldp(disk.hosts)
+    disk = {
+      folders: [],
+      hosts: [],
+      credentials: [],
+      maps: [],
+      workspaces: [],
+      secrets: {},
+      knownHosts: {},
+      ...loaded
+    }
+    if (!Array.isArray(disk.folders)) disk.folders = []
+    if (!Array.isArray(disk.hosts)) disk.hosts = []
+    if (!Array.isArray(disk.credentials)) disk.credentials = []
+    if (!Array.isArray(disk.maps)) disk.maps = []
+    if (!Array.isArray(disk.workspaces)) disk.workspaces = []
+    if (!disk.secrets || typeof disk.secrets !== 'object' || Array.isArray(disk.secrets)) disk.secrets = {}
+    if (!disk.knownHosts || typeof disk.knownHosts !== 'object' || Array.isArray(disk.knownHosts)) disk.knownHosts = {}
+    const hadJump = !!disk.settings && 'jump' in disk.settings
+      || disk.folders.some((folder) => 'jump' in folder.defaults)
+      || disk.hosts.some((host) => 'jump' in host.overrides)
+    if (disk.settings) disk.settings = withoutLegacyJump(disk.settings)
+    disk.folders = disk.folders.map((folder) => ({ ...folder, defaults: withoutLegacyJump(folder.defaults) }))
+    disk.hosts = disk.hosts.map((host) => ({ ...host, overrides: withoutLegacyJump(host.overrides) }))
+    const cleaned = cleanHostLldp(disk.hosts)
+    disk.hosts = cleaned.map(ensureVmFields)
+    let migrated = false
+    for (const [id, value] of Object.entries(disk.secrets)) {
+      if (typeof value === 'string' && value.startsWith('plain:') && canEncrypt()) {
+        disk.secrets[id] = encrypt(Buffer.from(value.slice(6), 'base64').toString())
+        migrated = true
+      }
+    }
+    if (migrated || hadJump || disk.hosts.some((host, i) => host !== cleaned[i])) write(migrated)
   }
   return disk
 }
 
-function write(): void {
+function write(migrated = false): void {
   const tmp = file() + '.tmp'
-  writeFileSync(tmp, JSON.stringify(disk, null, 2))
+  writeFileSync(tmp, JSON.stringify(disk, null, 2), { mode: 0o600 })
+  if (existsSync(file())) {
+    copyFileSync(migrated ? tmp : file(), file() + '.bak.tmp')
+    renameSync(file() + '.bak.tmp', file() + '.bak')
+  }
   renameSync(tmp, file())
 }
 
@@ -77,13 +161,59 @@ export function saveStore(next: Store, importing = false): StoreSnapshot {
   const previous = new Map(d.hosts.map((h) => [h.id, h]))
   const hosts = cleanHostLldp(next.hosts).map((h) => {
     const old = previous.get(h.id)
+    // A background VM check may have finished while the host editor was open.
+    const freshVm = !importing && old?.vm && h.vm?.kind === old.vm.kind && h.vm.revision !== old.vm.revision
+    const vm: Host['vm'] = freshVm && old?.vm && h.vm
+      ? { ...h.vm, placement: old.vm.placement, managedDescription: old.vm.managedDescription, error: old.vm.error, errorAt: old.vm.errorAt, revision: old.vm.revision }
+      : h.vm
+    const name = freshVm && old?.vm?.placement?.vmName ? old.name : h.name
+    let description = freshVm && old?.vm?.managedDescription
+      ? replaceVmDescription(h.description, h.vm?.managedDescription, old.vm.managedDescription)
+      : h.description
+    if (!importing && old?.vm?.kind !== h.vm?.kind && old?.vm?.managedDescription) {
+      description = replaceVmDescription(description, old.vm.managedDescription, '')
+    }
     if (!importing && old && (h.lldpRevision ?? 0) !== (old.lldpRevision ?? 0)) {
-      return { ...h, lldp: old.lldp, lldpRevision: old.lldpRevision }
+      return ensureVmFields({ ...h, name, description, vm, lldp: old.lldp, lldpRevision: old.lldpRevision })
     }
     const changed = importing || JSON.stringify(h.lldp) !== JSON.stringify(old?.lldp)
-    return { ...h, lldpRevision: (old?.lldpRevision ?? 0) + (changed ? 1 : 0) }
+    return ensureVmFields({ ...h, name, description, vm, lldpRevision: (old?.lldpRevision ?? 0) + (changed ? 1 : 0) })
   })
-  disk = { ...d, folders: next.folders, hosts: cleanHostLldp(hosts), credentials: next.credentials, maps: next.maps, workspaces: next.workspaces ?? [], settings: next.settings, secrets }
+  disk = {
+    ...d,
+    folders: next.folders.map((folder) => ({ ...folder, defaults: withoutLegacyJump(folder.defaults) })),
+    hosts: cleanHostLldp(hosts).map((host) => ({ ...host, overrides: withoutLegacyJump(host.overrides) })),
+    credentials: next.credentials, maps: next.maps, workspaces: next.workspaces ?? [],
+    settings: next.settings && withoutLegacyJump(next.settings), secrets
+  }
+  write()
+  return loadStore()
+}
+
+/** Apply a VM scan to the latest host without replacing edits made in the UI. */
+export function saveVmResult(hostId: string, kind: NonNullable<Host['vm']>['kind'], placement?: Omit<VmPlacement, 'previousHostName' | 'movedAt'>, error?: string): StoreSnapshot {
+  const host = read().hosts.find((h) => h.id === hostId)
+  if (!host || host.vm?.kind !== kind) return loadStore()
+  const previous = host.vm.placement
+  const physical = kind.endsWith('-host')
+  const moved = !physical && !!(previous && placement && previous.hostName.toLowerCase() !== placement.hostName.toLowerCase())
+  const managedDescription = physical ? undefined : placement ? vmDescription(placement) : host.vm.managedDescription
+  if (placement) {
+    host.name = placement.vmName?.trim() || host.name
+    if (!physical) host.description = replaceVmDescription(host.description, host.vm.managedDescription, managedDescription!)
+  }
+  host.vm = {
+    ...host.vm,
+    managedDescription,
+    placement: placement ? {
+      ...placement,
+      previousHostName: moved ? previous!.hostName : previous?.previousHostName,
+      movedAt: moved ? placement.checkedAt : previous?.movedAt
+    } : previous,
+    error: error || undefined,
+    errorAt: error ? Date.now() : undefined,
+    revision: (host.vm.revision ?? 0) + 1
+  }
   write()
   return loadStore()
 }
@@ -131,10 +261,19 @@ export function trustHost(address: string, port: number, key: Omit<KnownHost, 'a
 /** For export: the editable collections, trusted host keys and, only when asked, secrets in plain text. */
 export function dumpStore(withSecrets: boolean): { store: Store; knownHosts: Record<string, KnownHost>; secrets?: Record<string, string> } {
   const { secrets, knownHosts, ...store } = JSON.parse(JSON.stringify(read())) as OnDisk
+  const plainSecrets = withSecrets
+    ? Object.fromEntries(
+        Object.keys(secrets).flatMap((id) => {
+          const v = decrypt(secrets[id])
+          if (v === undefined) throw new Error('Не удалось расшифровать один из паролей. Экспорт отменён.')
+          return [[id, v]]
+        })
+      )
+    : undefined
   return {
     store,
     knownHosts,
-    secrets: withSecrets ? Object.fromEntries(Object.keys(secrets).map((id) => [id, decrypt(secrets[id])])) : undefined
+    secrets: plainSecrets
   }
 }
 
@@ -142,21 +281,30 @@ export function dumpStore(withSecrets: boolean): { store: Store; knownHosts: Rec
  * Writes an imported store. Secrets come in plain text and are encrypted for this machine;
  * known host keys only fill gaps, so a key trusted here is never replaced from a file.
  */
-export function applyImport(next: Store, knownHosts: Record<string, KnownHost>, secrets: Record<string, string>): StoreSnapshot {
+export function applyImport(next: Store, knownHosts: Record<string, KnownHost>, secrets: Record<string, string>, replace = false): StoreSnapshot {
   const d = read()
-  for (const [id, v] of Object.entries(secrets)) if (v) d.secrets[id] = encrypt(v)
-  disk = { ...d, knownHosts: { ...knownHosts, ...d.knownHosts } }
-  return saveStore(next, true)
+  const nextSecrets: Record<string, string> = replace ? {} : { ...d.secrets }
+  for (const [id, v] of Object.entries(secrets)) if (v) nextSecrets[id] = encrypt(v)
+  disk = { ...d, secrets: nextSecrets, knownHosts: { ...knownHosts, ...d.knownHosts } }
+  try { return saveStore(next, true) }
+  catch (error) { disk = d; throw error }
 }
 
-// "plain:" only where the OS has no keyring (rare Linux setups); Windows always has DPAPI.
+function canEncrypt(): boolean {
+  return safeStorage.isEncryptionAvailable() &&
+    (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend?.() !== 'basic_text')
+}
+
 function encrypt(v: string): string {
-  return safeStorage.isEncryptionAvailable()
-    ? safeStorage.encryptString(v).toString('base64')
-    : 'plain:' + Buffer.from(v).toString('base64')
+  if (!canEncrypt()) throw new Error('Защищённое хранилище ОС недоступно. Пароль не сохранён.')
+  return safeStorage.encryptString(v).toString('base64')
 }
 
-function decrypt(v: string): string {
-  if (v.startsWith('plain:')) return Buffer.from(v.slice(6), 'base64').toString()
-  return safeStorage.decryptString(Buffer.from(v, 'base64'))
+function decrypt(v: string): string | undefined {
+  try {
+    if (v.startsWith('plain:')) return Buffer.from(v.slice(6), 'base64').toString()
+    return safeStorage.decryptString(Buffer.from(v, 'base64'))
+  } catch {
+    return undefined
+  }
 }

@@ -8,6 +8,8 @@ function subscribe<A extends unknown[]>(channel: string, cb: (...args: A) => voi
 }
 
 const api: Api = {
+  clipboardRead: () => ipcRenderer.invoke('clipboard:read'),
+  clipboardWrite: (text) => ipcRenderer.invoke('clipboard:write', text),
   lldpAutoStatus: () => ipcRenderer.invoke('lldp:auto-status'),
   onLldpAutoStatus: (cb) => subscribe('lldp:auto-status', cb),
   lldpRead: (hostId, requestId) => ipcRenderer.invoke('lldp:read', hostId, requestId),
@@ -18,7 +20,7 @@ const api: Api = {
   onStoreChanged: (cb) => subscribe('store:changed', cb),
   exportConfig: (password) => ipcRenderer.invoke('config:export', password),
   importPick: () => ipcRenderer.invoke('config:import-pick'),
-  importApply: (token, mode, password) => ipcRenderer.invoke('config:import-apply', token, mode, password),
+  importApply: (token, mode, password, trustKeys) => ipcRenderer.invoke('config:import-apply', token, mode, password, trustKeys),
   foreignPick: () => ipcRenderer.invoke('foreign:pick'),
   foreignPlan: (token, opts) => ipcRenderer.invoke('foreign:plan', token, opts),
   foreignApply: (token, opts) => ipcRenderer.invoke('foreign:apply', token, opts),
@@ -38,11 +40,21 @@ const api: Api = {
   setChrome: (color, symbolColor, height) => ipcRenderer.send('app:chrome', color, symbolColor, height),
   monitorAll: () => ipcRenderer.invoke('monitor:all'),
   monitorProbe: (ids) => ipcRenderer.send('monitor:probe', ids),
+  vmScan: (hostId) => ipcRenderer.invoke('vm:scan', hostId),
+  vmScanAll: () => ipcRenderer.invoke('vm:scan-all'),
   onMonitor: (cb) => subscribe('monitor:update', cb),
   openInBrowser: (hostId, address) => ipcRenderer.invoke('host:browser', hostId, address),
   openWinbox: (hostId, address) => ipcRenderer.invoke('host:winbox', hostId, address),
   openVnc: (hostId, address) => ipcRenderer.invoke('host:vnc', hostId, address),
+  openTransfer: (hostId, address) => ipcRenderer.invoke('host:sftp', hostId, address),
+  transferConfig: () => ipcRenderer.invoke('transfer:config'),
   vncConfig: () => ipcRenderer.invoke('vnc:config'),
+  transferPickLocal: () => ipcRenderer.invoke('transfer:pick-local'),
+  transferLocal: (path) => ipcRenderer.invoke('transfer:local', path),
+  transferRemote: (path, sudoPassword) => ipcRenderer.invoke('transfer:remote', path, sudoPassword),
+  transferUpload: (local, remoteDir, sudoPassword, jobId) => ipcRenderer.invoke('transfer:upload', local, remoteDir, sudoPassword, jobId),
+  transferDownload: (remote, localDir, sudoPassword, jobId) => ipcRenderer.invoke('transfer:download', remote, localDir, sudoPassword, jobId),
+  onTransferProgress: (cb) => subscribe('transfer:progress', cb),
   vncStart: () => ipcRenderer.invoke('vnc:start'),
   vncReady: (sessionId) => ipcRenderer.send('vnc:ready', sessionId),
   vncSend: (sessionId, data) => ipcRenderer.send('vnc:send', sessionId, data),
@@ -50,6 +62,7 @@ const api: Api = {
   onVncData: (cb) => subscribe('vnc:data', cb),
   onVncClosed: (cb) => subscribe('vnc:closed', cb),
   openRdp: (hostId, address) => ipcRenderer.invoke('host:rdp', hostId, address),
+  forgetRdpCredential: (hostId) => ipcRenderer.invoke('host:rdp-forget', hostId),
   onData: (cb) => subscribe('ssh:data', cb),
   onClosed: (cb) => subscribe('ssh:closed', cb),
   onReturned: (cb) => subscribe('session:returned', cb),
@@ -61,5 +74,7 @@ const api: Api = {
   loadMapBackground: (file) => ipcRenderer.invoke('mapbg:load', file)
 }
 
-contextBridge.exposeInMainWorld('api', api)
-contextBridge.exposeInMainWorld('platform', process.platform)
+if (process.isMainFrame) {
+  contextBridge.exposeInMainWorld('api', api)
+  contextBridge.exposeInMainWorld('platform', process.platform)
+}

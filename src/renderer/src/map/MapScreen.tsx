@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type DragEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -13,7 +13,7 @@ import {
   type OnSelectionChangeParams
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { effectiveSettings } from '@shared/inherit'
+import { effectiveRemote, effectiveSettings } from '@shared/inherit'
 import { hostAddresses, type HostStatus, type MapBackground, type LinkShape, type MapLink, type MapNode, type MapZone, type NetMap, type StoreSnapshot, type ZoneShape } from '@shared/types'
 import { Button, EmptyState, Field, Group, IconButton, MenuButton, openActionMenu, openContextMenu, Row, SearchField, Segmented, Sheet, Tile, type MenuItem as MenuEntry } from '../design/components'
 import { Icon, type IconName } from '../design/icons'
@@ -38,6 +38,7 @@ interface Props {
   onBrowser(hostId: string, address?: string): void
   onWinbox(hostId: string, address?: string): void
   onVnc(hostId: string, address?: string): void
+  onTransfer(hostId: string, address?: string): void
   onRdp(hostId: string, address?: string): void
   onTools?(hostId: string, address?: string): void
   onEditHost(hostId: string): void
@@ -108,6 +109,9 @@ function MapWorkspace(p: Props) {
   /** Set by drag stop / resize end; the next render (with final positions) writes them to the store. */
   const [pendingLayout, setPendingLayout] = useState<{ rezone: string[] | 'all' } | null>(null)
   const flow = useReactFlow()
+  const fitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const skipSheetConfirmRef = useRef(false)
+  useEffect(() => () => { if (fitTimerRef.current) clearTimeout(fitTimerRef.current) }, [])
   /** Host list on the left of the map: can be hidden for more room. Kept across restarts. */
   const [paletteHidden, setPaletteHidden] = useState(() => {
     try {
@@ -125,20 +129,30 @@ function MapWorkspace(p: Props) {
       }
       return !h
     })
-  /** Backdrop pictures by file name, loaded once: null when the file is missing. */
+  /** Keep only the visible backdrop. A single data URL can retain over 50 MB. */
   const [bgUrls, setBgUrls] = useState<Map<string, string | null>>(new Map())
   const bg = active?.background
   useEffect(() => {
     const f = bg?.file
-    if (!f || bgUrls.has(f)) return
-    window.api.loadMapBackground(f).then((url) => setBgUrls((m) => new Map(m).set(f, url)), () => setBgUrls((m) => new Map(m).set(f, null)))
+    let current = true
+    setBgUrls(new Map())
+    if (f) window.api.loadMapBackground(f).then(
+      (url) => { if (current) setBgUrls(new Map([[f, url]])) },
+      () => { if (current) setBgUrls(new Map([[f, null]])) }
+    )
+    return () => { current = false }
   }, [bg?.file])
 
   const hostsById = useMemo(() => new Map(store.hosts.map((h) => [h.id, h])), [store.hosts])
 
   // Live positions while dragging; persisted on drag stop.
   const [nodes, setNodes] = useState<MapFlowNode[]>([])
+  const lastSheet = useRef<NetMap | undefined>(undefined)
   useEffect(() => {
+    // A monitor render can land between the last drag event and persistLayout.
+    // Only a new sheet snapshot may replace coordinates in this interval.
+    const statusOnly = lastSheet.current === active
+    lastSheet.current = active ?? undefined
     if (!active) return setNodes([])
     setNodes((prev) => {
       const sel = new Set(prev.filter((n) => n.selected).map((n) => n.id))
@@ -223,6 +237,14 @@ function MapWorkspace(p: Props) {
         if (!old) return fn
         // The same node as before keeps its object, so React Flow neither re-renders nor re-measures it;
         // a changed one keeps its measured size, or it is hidden until measured again (the map flickered).
+        if (statusOnly) {
+          fn.position = old.position
+          fn.parentId = old.parentId
+          if (fn.type === 'zone' || fn.type === 'backdrop') {
+            fn.width = old.width
+            fn.height = old.height
+          }
+        }
         if (sameNode(old, fn)) return old
         return { ...fn, measured: old.measured } as MapFlowNode
       })
@@ -425,7 +447,9 @@ function MapWorkspace(p: Props) {
     const zoneGone = new Set(ids.filter((id) => active.zones?.some((z) => z.id === id)))
     const gone = new Set(ids.filter((id) => !zoneGone.has(id)))
     const sheets = active.nodes.filter((n) => gone.has(n.id) && n.sheetId).map((n) => n.sheetId!)
-    if (sheets.length && !(await ask(`Вместе с узлом удалится вложенный лист (${sheets.map((id) => maps.find((m) => m.id === id)?.name).join(', ')}) со всем содержимым. Удалить?`, { ok: 'Удалить', destructive: true }))) return
+    const skipConfirm = skipSheetConfirmRef.current
+    skipSheetConfirmRef.current = false
+    if (sheets.length && !skipConfirm && !(await ask(`Вместе с узлом удалится вложенный лист (${sheets.map((id) => maps.find((m) => m.id === id)?.name).join(', ')}) со всем содержимым. Удалить?`, { ok: 'Удалить', destructive: true }))) return
     const next = maps.map((m) =>
       m.id === active.id
         ? {
@@ -478,7 +502,14 @@ function MapWorkspace(p: Props) {
     setPendingLayout(null)
     persistLayout(pendingLayout.rezone)
   }, [pendingLayout])
-  const onDragStop = (_e: unknown, _n: unknown, dragged: MapFlowNode[]) => setPendingLayout({ rezone: dragged.filter((n) => n.type !== 'zone' && n.type !== 'backdrop').map((n) => n.id) })
+  const onDragStop = (_e: unknown, _n: unknown, dragged: MapFlowNode[]) => {
+    const positions = new Map(dragged.map(n => [n.id, { ...n.position }]))
+    setNodes(current => current.map(n => {
+      const position = positions.get(n.id)
+      return position ? { ...n, position, dragging: false } : n
+    }))
+    setPendingLayout({ rezone: dragged.filter(n => n.type !== 'zone' && n.type !== 'backdrop').map(n => n.id) })
+  }
 
   /** Default size of a new zone. */
   const ZONE_SIZE: Record<ZoneShape, { w: number; h: number }> = { rect: { w: 560, h: 340 }, square: { w: 400, h: 400 }, circle: { w: 420, h: 420 } }
@@ -552,10 +583,12 @@ function MapWorkspace(p: Props) {
       const w = Math.round(img.naturalWidth * k) || 1200
       const h = Math.round(img.naturalHeight * k) || 800
       const c = flow.screenToFlowPosition({ x: window.innerWidth / 2, y: window.innerHeight / 2 })
-      setBgUrls((m) => new Map(m).set(got.file, got.url))
       const old = active.background
       updateMap((m) => ({ ...m, background: old ? { ...old, file: got.file, h: Math.round((old.w * h) / w), unlocked: true } : { file: got.file, x: Math.round(c.x - w / 2), y: Math.round(c.y - h / 2), w, h, unlocked: true } }))
-      if (!old) setTimeout(() => flow.fitView({ padding: 0.1, duration: 300 }), 50)
+      if (!old) {
+        if (fitTimerRef.current) clearTimeout(fitTimerRef.current)
+        fitTimerRef.current = setTimeout(() => flow.fitView({ padding: 0.1, duration: 300 }), 50)
+      }
     } catch (e) {
       p.onError('Не удалось загрузить подложку', errorText(e))
     }
@@ -580,8 +613,9 @@ function MapWorkspace(p: Props) {
     if (!h) return
     const choices: MenuEntry[] = [
       ...(h.sshEnabled !== false ? [{ label: 'SSH', icon: 'terminal' as const, onSelect: () => p.onConnect(hostId) }] : []),
-      ...(h.remote?.rdp ? [{ label: 'RDP · mstsc', icon: 'pc' as const, onSelect: () => p.onRdp(hostId) }] : []),
-      ...(h.remote?.vnc ? [{ label: 'VNC', icon: 'pc' as const, onSelect: () => p.onVnc(hostId) }] : [])
+      ...(h.sshEnabled !== false ? [{ label: 'SFTP · файлы', icon: 'folder' as const, onSelect: () => p.onTransfer(hostId) }] : []),
+      ...(effectiveRemote(store.folders, h).rdp ? [{ label: 'RDP · mstsc', icon: 'pc' as const, onSelect: () => p.onRdp(hostId) }] : []),
+      ...(effectiveRemote(store.folders, h).vnc ? [{ label: 'VNC', icon: 'pc' as const, onSelect: () => p.onVnc(hostId) }] : [])
     ]
     if (choices.length === 1) choices[0].onSelect()
     else if (choices.length) openActionMenu(x, y, choices, h.name)
@@ -757,6 +791,12 @@ function MapWorkspace(p: Props) {
                 const chosen = new Set(nodes.filter((n) => n.selected).map((n) => n.id))
                 const keep = ns.filter((n) => chosen.has(n.id))
                 const kept = new Set(keep.map((n) => n.id))
+                const sheets = active.nodes.filter((n) => kept.has(n.id) && n.sheetId).map((n) => n.sheetId!)
+                if (sheets.length) {
+                  if (!(await ask(`Вместе с узлом удалится вложенный лист (${sheets.map((id) => maps.find((m) => m.id === id)?.name).join(', ')}) со всем содержимым. Удалить?`, { ok: 'Удалить', destructive: true })))
+                    return { nodes: [], edges: [] }
+                  skipSheetConfirmRef.current = true
+                }
                 return { nodes: keep, edges: es.filter((e) => e.selected || kept.has(e.source) || kept.has(e.target)) }
               }}
               onSelectionChange={onSelectionChange}
@@ -884,8 +924,9 @@ function MapWorkspace(p: Props) {
                 {menuHost && (
                   <>
                     {hostsById.get(menuHost)?.sshEnabled !== false && hostItems(menuHost, { label: 'Открыть SSH', icon: 'terminal' }, (a) => p.onConnect(menuHost, a))}
-                    {hostsById.get(menuHost)?.remote?.rdp && hostItems(menuHost, { label: 'Открыть RDP', icon: 'pc' }, (a) => p.onRdp(menuHost, a))}
-                    {hostsById.get(menuHost)?.remote?.vnc && hostItems(menuHost, { label: 'Открыть VNC', icon: 'pc' }, (a) => p.onVnc(menuHost, a))}
+                    {hostsById.get(menuHost)?.sshEnabled !== false && hostItems(menuHost, { label: 'SFTP · файлы', icon: 'folder' }, (a) => p.onTransfer(menuHost, a))}
+                    {hostsById.get(menuHost) && effectiveRemote(store.folders, hostsById.get(menuHost)!).rdp && hostItems(menuHost, { label: 'Открыть RDP', icon: 'pc' }, (a) => p.onRdp(menuHost, a))}
+                    {hostsById.get(menuHost) && effectiveRemote(store.folders, hostsById.get(menuHost)!).vnc && hostItems(menuHost, { label: 'Открыть VNC', icon: 'pc' }, (a) => p.onVnc(menuHost, a))}
                     {selectedHosts.length > 1 && (
                       <MenuItem label={`Подключиться к выбранным (${selectedHosts.length})`} icon="grid" onSelect={() => (setMenu(null), p.onConnectMany(selectedHosts, `${active?.name ?? 'Карта'}: выбранные`))} />
                     )}
@@ -942,7 +983,7 @@ function MapWorkspace(p: Props) {
         <Sheet
           title="Подпись"
           onCancel={() => setLabelEdit(null)}
-          onDone={() => (updateMap((m) => ({ ...m, nodes: m.nodes.map((x) => (x.id === labelEdit.nodeId ? { ...x, label: labelEdit.text } : x)) })), setLabelEdit(null))}
+          onDone={() => (updateMap((m) => ({ ...m, nodes: m.nodes.map((x) => (x.id === labelEdit.nodeId ? { ...x, label: labelEdit.text.trim() || 'Подпись' } : x)) })), setLabelEdit(null))}
         >
           <Group footer="Например: провайдер, облако, «Корпус Б», «DMZ».">
             <Row label="Текст">

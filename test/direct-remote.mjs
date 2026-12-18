@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
-const { rdpDestination, rdpUser, rdpFile } = require('../out/test/main/integrations/mstsc.cjs')
+const { rdpDestination, rdpUser, rdpLaunchArgs } = require('../out/test/main/integrations/mstsc.cjs')
+const { rdpTargetsAfterSecretChange, rdpTargetsAfterStoreChange } = require('../out/test/main/integrations/rdp-credential-cleanup.cjs')
 const { VncChannel } = require('../out/test/renderer/src/VncChannel.cjs')
 
 assert.equal(rdpDestination('server.example', 3389), 'server.example')
@@ -10,9 +11,22 @@ assert.equal(rdpDestination('2001:db8::1', 3390), '[2001:db8::1]:3390')
 assert.equal(rdpUser('admin', 'DOMAIN'), 'DOMAIN\\admin')
 assert.equal(rdpUser('OTHER\\admin', 'DOMAIN'), 'OTHER\\admin')
 assert.throws(() => rdpDestination('server\r\npassword:s:secret', 3389))
-const rdpText = rdpFile('server.example', 'DOMAIN\\admin').subarray(2).toString('utf16le')
-assert.match(rdpText, /full address:s:server\.example\r\nusername:s:DOMAIN\\admin/)
-assert.doesNotMatch(rdpText, /password:s:/)
+assert.deepEqual(rdpLaunchArgs(rdpDestination('server.example', 3389)), ['/v:server.example'])
+assert.deepEqual(rdpLaunchArgs(rdpDestination('server.example', 3390)), ['/v:server.example:3390'])
+
+const folder = { id: 'folder', parentId: null, name: 'Servers', defaults: {}, remote: { rdp: { port: 3390, username: 'admin' } } }
+const host = { id: 'host', folderId: 'folder', name: 'Server', address: '192.0.2.10', addresses: ['192.0.2.11'], overrides: {} }
+const before = { folders: [folder], hosts: [host], credentials: [], secretIds: ['rdp:folder'] }
+assert.deepEqual(rdpTargetsAfterSecretChange(before, 'rdp:folder'), ['TERMSRV/192.0.2.10:3390', 'TERMSRV/192.0.2.11:3390'])
+assert.deepEqual(rdpTargetsAfterSecretChange(before, 'vnc:folder'), [])
+assert.deepEqual(rdpTargetsAfterStoreChange(before, { ...before, hosts: [{ ...host, name: 'Renamed' }] }), [])
+assert.deepEqual(rdpTargetsAfterStoreChange(before, { ...before, folders: [{ ...folder, remote: { rdp: null } }] }), ['TERMSRV/192.0.2.10:3390', 'TERMSRV/192.0.2.11:3390'])
+assert.deepEqual(rdpTargetsAfterStoreChange(before, { ...before, hosts: [] }), ['TERMSRV/192.0.2.10:3390', 'TERMSRV/192.0.2.11:3390'])
+assert.deepEqual(rdpTargetsAfterStoreChange(before, { ...before, hosts: [{ ...host, address: '192.0.2.12' }] }), ['TERMSRV/192.0.2.10:3390', 'TERMSRV/192.0.2.11:3390'])
+assert.deepEqual(rdpTargetsAfterStoreChange(before, { ...before, folders: [{ ...folder, remote: { rdp: { port: 3391, username: 'admin' } } }] }), ['TERMSRV/192.0.2.10:3390', 'TERMSRV/192.0.2.11:3390'])
+const withAccount = { ...before, folders: [{ ...folder, remote: { rdp: { credentialId: 'account' } } }], credentials: [{ id: 'account', name: 'Windows', username: 'admin' }], secretIds: ['account'] }
+assert.deepEqual(rdpTargetsAfterSecretChange(withAccount, 'account'), ['TERMSRV/192.0.2.10', 'TERMSRV/192.0.2.11'])
+assert.deepEqual(rdpTargetsAfterStoreChange(withAccount, { ...withAccount, credentials: [] }), ['TERMSRV/192.0.2.10', 'TERMSRV/192.0.2.11'])
 
 let dataHandler
 let closeHandler

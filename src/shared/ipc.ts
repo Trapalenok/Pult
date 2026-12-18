@@ -4,6 +4,8 @@ import type { LldpSnapshot, LldpAutoStatus } from './lldp'
 
 /** API exposed to the renderer as window.api. Secrets go in via setSecret and never come back out. */
 export interface Api {
+  clipboardRead(): Promise<string>
+  clipboardWrite(text: string): Promise<void>
   lldpAutoStatus(): Promise<LldpAutoStatus[]>
   onLldpAutoStatus(cb: (status: LldpAutoStatus) => void): () => void
   /** Explicit read-only SNMP request; opening a host never starts it. */
@@ -23,7 +25,7 @@ export interface Api {
   /** Open dialog, then reads and checks the file. Null when cancelled; throws on a bad file. */
   importPick(): Promise<ImportPreview | null>
   /** merge: add what is missing, keep everything already here. replace: the file becomes the base. */
-  importApply(token: string, mode: ImportMode, password?: string): Promise<StoreSnapshot>
+  importApply(token: string, mode: ImportMode, password?: string, trustKeys?: boolean): Promise<StoreSnapshot>
   /** Open dialog for another program's base (SQLite, CSV, JSON). Null when cancelled. Never modifies the file. */
   foreignPick(): Promise<ForeignPreview | null>
   /** Dry run: what foreignApply would do with these options. */
@@ -55,12 +57,23 @@ export interface Api {
   setChrome(color: string, symbolColor: string, height?: number): void
   monitorAll(): Promise<HostStatus[]>
   monitorProbe(hostIds: string[]): void
+  /** Read the selected VM's physical host now and update its saved placement. */
+  vmScan(hostId: string): Promise<void>
+  vmScanAll(): Promise<{ total: number; failed: number }>
   onMonitor(cb: (changed: HostStatus[]) => void): () => void
   /** address: one of the host's addresses; by default the one monitoring last saw answer. */
   openInBrowser(hostId: string, address?: string): Promise<void>
   openWinbox(hostId: string, address?: string): Promise<void>
   openVnc(hostId: string, address?: string): Promise<void>
+  openTransfer(hostId: string, address?: string): Promise<void>
+  transferConfig(): Promise<{ title: string }>
   vncConfig(): Promise<{ password?: string; username?: string; viewOnly: boolean; title: string }>
+  transferPickLocal(): Promise<string | null>
+  transferLocal(path: string): Promise<{ name: string; directory: boolean; size: number }[]>
+  transferRemote(path: string, sudoPassword?: string): Promise<{ name: string; directory: boolean; size: number }[]>
+  transferUpload(local: string, remoteDir: string, sudoPassword?: string, jobId?: string): Promise<string>
+  transferDownload(remote: string, localDir: string, sudoPassword?: string, jobId?: string): Promise<string>
+  onTransferProgress(cb: (jobId: string, transferred: number, total: number) => void): () => void
   vncStart(): Promise<string>
   vncReady(sessionId: string): void
   vncSend(sessionId: string, data: ArrayBuffer): void
@@ -68,6 +81,7 @@ export interface Api {
   onVncData(cb: (sessionId: string, data: Uint8Array) => void): () => void
   onVncClosed(cb: (sessionId: string) => void): () => void
   openRdp(hostId: string, address?: string): Promise<void>
+  forgetRdpCredential(hostId: string): Promise<void>
   /** end: session offset just after this chunk, to skip chunks already replayed from scrollback. */
   onData(cb: (sessionId: string, data: string, end: number) => void): () => void
   onClosed(cb: (sessionId: string, reason: string) => void): () => void

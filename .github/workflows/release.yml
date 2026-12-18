@@ -34,18 +34,34 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run test:transfer
-      - run: npm run test:lldp
-      - run: npm run test:legacy
-      - run: npm run dist:win -- --publish never
-      - run: npm run dist:legacy -- --publish never
-      - name: Verify release files and checksums
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:e2e
+      - name: Build signed Pult
+        run: npm run dist:win -- --publish never --config.forceCodeSigning=true
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+      - name: Build signed Pult Legacy
+        run: npm run dist:legacy -- --publish never --config.forceCodeSigning=true
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+      - run: node scripts/test-legacy-runtime.cjs
+      - run: node scripts/test-e2e.cjs .build-2012/out/renderer
+      - name: Verify signatures and checksums
         shell: pwsh
         run: |
           $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $names = @("Pult-Setup-$v.exe", "Pult-$v-portable.exe", "Pult-Legacy-Setup-$v.exe", "Pult-Legacy-$v-portable.exe")
           foreach ($name in $names) {
             if (-not (Test-Path "dist/$name")) { throw "Missing dist/$name" }
+          }
+          $signed = @($names | ForEach-Object { "dist/$_" }) + @("dist/win-unpacked/Pult.exe", ".build-2012/dist/win-unpacked/Pult Legacy.exe")
+          foreach ($file in $signed) {
+            if (-not (Test-Path $file)) { throw "Missing $file" }
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid') { throw "Invalid or missing Authenticode signature: $file ($($signature.Status))" }
           }
           $names | ForEach-Object {
             $hash = (Get-FileHash "dist/$_" -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -1,6 +1,6 @@
 import { effectiveSettings, snmpCommunityOwner } from '@shared/inherit'
-import { hostAddresses, snmpSecretId, type EffectiveSettings, type Host, type HostStatus, type StoreSnapshot } from '@shared/types'
-import { pingRetry, tcpPingRetry, type TcpOpen } from './ping'
+import { hostAddresses, snmpSecretId, type Host, type HostStatus, type StoreSnapshot } from '@shared/types'
+import { pingRetry } from './ping'
 import { pollSnmp } from './snmp'
 
 const HISTORY = 30
@@ -29,30 +29,38 @@ interface SnmpMemo {
 export class Monitor {
   private status = new Map<string, HostStatus>()
   private timer?: NodeJS.Timeout
+  private started = false
+  private stopped = false
   private running = false
   private roundNo = 0
   private snmpMemo = new Map<string, SnmpMemo>()
+  private abort = new AbortController()
 
   constructor(
     private store: () => StoreSnapshot,
     private secret: (id: string) => string | undefined,
-    private emit: (changed: HostStatus[]) => void,
-    /** How to reach the host through the jump host when its ping should go that way; undefined = ICMP from this PC. */
-    private viaJump: (host: Host, s: EffectiveSettings) => { open: TcpOpen; label: string } | undefined = () => undefined,
-    /** True while sessions are opening through the jump host: probes through it wait, the last result stays. */
-    private jumpBusy: () => boolean = () => false
+    private emit: (changed: HostStatus[]) => void
   ) {}
 
   start(): void {
+    if (this.started) return
+    this.started = true
+    this.stopped = false
+    this.abort = new AbortController()
     const tick = async () => {
       await this.round().catch(() => {})
+      if (this.stopped) return
       this.timer = setTimeout(tick, (this.store().settings?.monitorInterval ?? 30) * 1000)
     }
     tick()
   }
 
   stop(): void {
+    this.stopped = true
+    this.started = false
+    this.abort.abort()
     clearTimeout(this.timer)
+    this.timer = undefined
   }
 
   all(): HostStatus[] {
@@ -73,7 +81,7 @@ export class Monitor {
   }
 
   private async round(): Promise<void> {
-    if (this.running) return
+    if (this.running || this.stopped) return
     this.running = true
     this.roundNo++
     try {
@@ -91,13 +99,13 @@ export class Monitor {
     const flush = () => {
       clearTimeout(flushTimer)
       flushTimer = undefined
-      if (batch.length) this.emit(batch)
+      if (!this.stopped && batch.length) this.emit(batch)
       batch = []
     }
     const worker = async () => {
-      for (let id = queue.shift(); id; id = queue.shift()) {
+      for (let id = queue.shift(); id && !this.stopped; id = queue.shift()) {
         const s = await this.checkOne(id)
-        if (!s) continue
+        if (!s || this.stopped) continue
         batch.push(s)
         flushTimer ??= setTimeout(flush, EMIT_EVERY)
       }
@@ -110,6 +118,7 @@ export class Monitor {
   }
 
   private async checkOne(hostId: string): Promise<HostStatus | undefined> {
+    if (this.stopped) return
     const store = this.store()
     const host = store.hosts.find((h) => h.id === hostId)
     if (!host) return
@@ -118,10 +127,8 @@ export class Monitor {
     const communityOwner = s.snmp ? snmpCommunityOwner(store.folders, host, store.secretIds) : undefined
     const community = communityOwner ? this.secret(snmpSecretId(communityOwner)) : undefined
 
-    const via = s.ping ? this.viaJump(host, s) : undefined
-    if (via && prev && this.jumpBusy()) return
     const addrs = hostAddresses(host)
-    const pingOne = (a: string) => (via ? tcpPingRetry(via.open, a, s.port) : pingRetry(a))
+    const pingOne = (a: string) => pingRetry(a, 3, this.abort.signal)
     const memo = this.snmpMemo.get(hostId) ?? { fails: 0, next: 0, tempNext: 0 }
     // Quiet SNMP: the last answer (a failure) stands until its turn comes again.
     const snmpDue = !!community && (memo.fails < SNMP_QUIET_AFTER || this.roundNo >= memo.next)
@@ -146,6 +153,7 @@ export class Monitor {
         snmpDue ? snmpPoll(preferred) : Promise.resolve(undefined)
       ])
     }
+    if (this.stopped) return
     if (snmpStatus) {
       if (snmpStatus.ok) {
         memo.fails = 0
@@ -168,7 +176,6 @@ export class Monitor {
       alive,
       rtt: rtt ?? undefined,
       history,
-      probe: via ? `TCP :${s.port} ${via.label}` : undefined,
       addresses: perAddress,
       preferred: addrs.length > 1 ? preferred : undefined,
       snmp: s.snmp ? (snmpStatus ?? { ok: false, error: 'не задан community' }) : undefined,

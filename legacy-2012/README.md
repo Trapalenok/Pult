@@ -9,8 +9,8 @@ Server 2012 и 2012 R2. Electron 23 и новее на этих системах
 npm run dist:legacy
 ```
 
-Скрипт `scripts/build-2012.mjs` копирует `src`, `build` и эту папку в `.build-2012\`, ставит там
-Electron 22 (остальные пакеты по `package-lock.json` основной сборки), собирает и кладёт в `dist\`
+Скрипт `scripts/build-2012.mjs` копирует `src`, `build` и эту папку в `.build-2012\`, устанавливает там
+Electron 22 и зависимости по отдельному lock-файлу, собирает и кладёт в `dist\`
 `Pult-Legacy-Setup-<версия>.exe` и `Pult-Legacy-<версия>-portable.exe`. Основной `node_modules` и
 `npm run dist:win` не меняются. Версия та же, что в `package.json`: все правки основной сборки
 попадают в Pult Legacy при следующей сборке сами.
@@ -26,3 +26,5 @@ Electron 22 (остальные пакеты по `package-lock.json` основ
   Pult Legacy только для старых серверов в локальной сети.
 - RDP открывается через системный `mstsc.exe` на компьютере оператора. У хоста можно отключить SSH;
   двойной щелчок предлагает включённые SSH, RDP и VNC.
+
+Сборка использует собственный `legacy-2012/package-lock.json`. После обновления зависимостей синхронизируйте его с основной версией, сохраняя Electron из `edition.json`. Для проверки после `npm test` и сборки Legacy выполните `node scripts/test-legacy-runtime.cjs` и `node scripts/test-e2e.cjs .build-2012/out/renderer`. Для автономного теста можно указать путь к electron.exe в PULT_LEGACY_ELECTRON.

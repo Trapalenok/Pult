@@ -1,7 +1,7 @@
 import { useState } from 'react'
-import { effectiveSettings } from '@shared/inherit'
-import type { Folder, FolderKind, StoreSnapshot } from '@shared/types'
-import { Button, Field, Group, Row, Sheet, Toggle } from '../design/components'
+import { effectiveRemote, effectiveSettings } from '@shared/inherit'
+import { remoteSecretId, type Folder, type FolderKind, type StoreSnapshot } from '@shared/types'
+import { Button, Field, Group, Row, Select, Sheet, Toggle } from '../design/components'
 import { describeOwn, folderPath, kindMeta, newId, ownSummary, subtreeIds } from '../util'
 import { CommunityRow, connectionRows, FolderSelect, inheritedLogin, initialLogin, KindPicker, LoginRows, TintPicker, type LoginDraft } from './fields'
 import type { SecretEdits } from './HostSheet'
@@ -25,6 +25,8 @@ export function FolderSheet({ store, folder, defaultParentId, onCancel, onSave, 
   const [login, setLogin] = useState<LoginDraft>(() => initialLogin(draft.id, draft.defaults, store.secretIds))
   const [community, setCommunity] = useState('')
   const [clearCommunity, setClearCommunity] = useState(false)
+  const [remotePasswords, setRemotePasswords] = useState({ vnc: '', rdp: '' })
+  const [clearRemote, setClearRemote] = useState({ vnc: false, rdp: false })
   const [applyInside, setApplyInside] = useState(false)
   // Hosts and subfolders at any depth inside, and what they set themselves.
   const inside = folder ? subtreeIds(store.folders, folder.id) : new Set<string>()
@@ -35,20 +37,58 @@ export function FolderSheet({ store, folder, defaultParentId, onCancel, onSave, 
   // Inherited values = what a host placed directly in this folder's parent would get.
   const probe = { id: '\0', folderId: draft.parentId, name: '', address: '', overrides: {} }
   const inherited = effectiveSettings(store.folders, probe)
+  const inheritedRemote = effectiveRemote(store.folders, probe)
   const rows = connectionRows({ value: draft.defaults, inherited, onChange: (defaults) => setDraft({ ...draft, defaults }) })
   const snmpOn = draft.defaults.snmp ?? inherited.snmp
+  const validPort = (p?: number) => p === undefined || (Number.isInteger(p) && p >= 1 && p <= 65535)
+  const portsValid = validPort(draft.defaults.port) && validPort(draft.remote?.vnc?.port) && validPort(draft.remote?.rdp?.port)
   const kind = kindMeta(draft.kind)
 
   return (
     <Sheet
       title={folder ? `Изменить: ${kind.label.toLowerCase()}` : `Новая папка: ${kind.label.toLowerCase()}`}
       onCancel={onCancel}
-      onDone={() => onSave({ ...draft, name: draft.name.trim() }, { login, community: community ? community : clearCommunity ? null : undefined }, applyInside)}
-      doneDisabled={!draft.name.trim()}
+      onDone={() => onSave({ ...draft, name: draft.name.trim() }, {
+        login, community: community ? community : clearCommunity ? null : undefined,
+        vnc: remotePasswords.vnc || (clearRemote.vnc ? null : undefined),
+        rdp: remotePasswords.rdp || (clearRemote.rdp ? null : undefined)
+      }, applyInside)}
+      doneDisabled={!draft.name.trim() || !portsValid}
       doneLabel={folder ? 'Готово' : 'Создать'}
     >
       <Group header="Тип">
         <Row label={<KindPicker value={draft.kind} onChange={(k: FolderKind) => setDraft({ ...draft, kind: k })} />} />
+      </Group>
+
+      <Group header="VNC и RDP для хостов внутри" footer="Хосты наследуют протокол, порт и доступы от ближайшей папки. Свои настройки хоста имеют приоритет.">
+        {(['vnc', 'rdp'] as const).map((protocol) => {
+          const config = draft.remote?.[protocol]
+          const mode = config === null ? 'off' : config ? 'on' : 'inherit'
+          const port = protocol === 'vnc' ? 5900 : 3389
+          const saved = store.secretIds.includes(remoteSecretId(protocol, draft.id)) && !clearRemote[protocol]
+          const update = (patch: Record<string, unknown>) => setDraft((d) => ({ ...d, remote: {
+            ...d.remote, [protocol]: { ...d.remote?.[protocol], ...patch }
+          } }))
+          return <div key={protocol}>
+            <Row label={protocol.toUpperCase()}>
+              <Select value={mode} onChange={(value) => setDraft((d) => ({ ...d, remote: {
+                ...d.remote, [protocol]: value === 'inherit' ? undefined : value === 'off' ? null : { ...inheritedRemote[protocol], port: inheritedRemote[protocol]?.port ?? port }
+              } }))} options={[
+                { value: 'inherit', label: inheritedRemote[protocol] ? 'Наследовать (включён)' : 'Наследовать (выключен)' },
+                { value: 'on', label: 'Включить для папки' },
+                { value: 'off', label: 'Выключить для папки' }
+              ]} />
+            </Row>
+            {config && <>
+              <Row label="Порт"><Field inputMode="numeric" value={config.port ?? port} onChange={(e) => update({ port: Number(e.target.value.replace(/\D/g, '')) || undefined })} /></Row>
+              {protocol === 'rdp' && <Row label="Учётка Windows"><Select value={draft.remote?.rdp?.credentialId ?? ''} onChange={(credentialId) => update({ credentialId: credentialId || undefined })} options={[{ value: '', label: 'Логин и пароль папки' }, ...store.credentials.map((c) => ({ value: c.id, label: `${c.name} · ${c.username}` }))]} /></Row>}
+              {(protocol === 'vnc' || !draft.remote?.rdp?.credentialId) && <Row label="Пользователь"><Field value={config.username ?? ''} placeholder={protocol === 'vnc' ? 'если сервер требует' : 'логин Windows'} onChange={(e) => update({ username: e.target.value || undefined })} /></Row>}
+              {protocol === 'rdp' && !draft.remote?.rdp?.credentialId && <Row label="Домен"><Field value={draft.remote?.rdp?.domain ?? ''} placeholder="необязательно" onChange={(e) => update({ domain: e.target.value || undefined })} /></Row>}
+              {protocol === 'vnc' && <Row label="Режим"><Select value={draft.remote?.vnc?.viewOnly ? 'view' : 'control'} onChange={(v) => update({ viewOnly: v === 'view' })} options={[{ value: 'control', label: 'Управление' }, { value: 'view', label: 'Только просмотр' }]} /></Row>}
+              {(protocol === 'vnc' || !draft.remote?.rdp?.credentialId) && <Row label="Пароль"><span className="addr-row"><Field type="password" value={remotePasswords[protocol]} placeholder={saved ? 'Сохранён; пусто — оставить' : 'необязательно'} onChange={(e) => { const v = e.target.value; setRemotePasswords((p) => ({ ...p, [protocol]: v })); if (v) setClearRemote((p) => ({ ...p, [protocol]: false })) }} />{saved && <Button variant="plain" size="sm" onClick={() => setClearRemote((p) => ({ ...p, [protocol]: true }))}>Удалить</Button>}</span></Row>}
+            </>}
+          </div>
+        })}
       </Group>
 
       <Group footer={draft.parentId ? `Путь: ${folderPath(store.folders, draft.parentId)} / ${draft.name || '…'}` : undefined}>
@@ -65,7 +105,6 @@ export function FolderSheet({ store, folder, defaultParentId, onCancel, onSave, 
         <LoginRows store={store} ownerId={draft.id} draft={login} onChange={setLogin} inherited={inheritedLogin(store, draft.parentId)} />
         {rows.port}
         {rows.algo}
-        {store.settings?.jump?.enabled && rows.jump}
       </Group>
 
       {own && own.items > 0 && (
@@ -86,7 +125,7 @@ export function FolderSheet({ store, folder, defaultParentId, onCancel, onSave, 
         {rows.ping}
         {rows.snmp}
         {snmpOn && (
-          <CommunityRow store={store} ownerId={draft.id} probe={probe} value={community} cleared={clearCommunity} onChange={setCommunity} onClear={() => setClearCommunity(true)} />
+          <CommunityRow store={store} ownerId={draft.id} probe={probe} value={community} cleared={clearCommunity} onChange={(v) => { setCommunity(v); if (v) setClearCommunity(false) }} onClear={() => setClearCommunity(true)} />
         )}
       </Group>
 

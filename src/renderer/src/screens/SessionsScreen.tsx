@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
-import type { Tint } from '@shared/types'
-import { Button, EmptyState, IconButton, openContextMenu, Segmented } from '../design/components'
+import { useEffect, useRef, useState, type DragEvent } from 'react'
+import type { Tint, Workspace } from '@shared/types'
+import { Button, EmptyState, IconButton, openActionMenu, openContextMenu, Segmented, type MenuItem } from '../design/components'
 import { Icon } from '../design/icons'
 import { TerminalPane, type PaneSession } from '../terminal/TerminalPane'
 
@@ -41,6 +41,7 @@ interface Props {
   shown: boolean
   sessions: PaneSession[]
   groups: SessionGroup[]
+  workspaces: Workspace[]
   /** Tab keys in the order they were opened. */
   tabs: string[]
   pending: { key: string; title: string; groupId?: string }[]
@@ -67,6 +68,10 @@ interface Props {
   onReconnect(id: string): void
   onClose(id: string): void
   onCloseTab(key: string): void
+  /** Existing SSH connections stay open while their panes move into a shared tab. */
+  onMergeTabs(sourceId: string, targetKey: string): void
+  onMoveToWorkspace(sessionId: string, workspace: Workspace): void
+  onNewWorkspaceFromSession(sessionId: string): void
   /** Close the panes of sessions that already ended (connection lost, closed by the switch). */
   onCloseDead(ids: string[]): void
   /** Save the hosts of a group as a workspace. */
@@ -91,20 +96,45 @@ export function SessionsScreen(p: Props) {
     if (!p.broadcast) p.onGroupAll(live.map((s) => s.sessionId), true)
     p.onBroadcast(!p.broadcast)
   }
+  const keyStateRef = useRef({ shown: p.shown, toggleBroadcast })
+  keyStateRef.current = { shown: p.shown, toggleBroadcast }
   useEffect(() => {
     // Ctrl + Shift + B, also while a terminal has the keyboard (capture phase, before xterm sees it).
     const onKey = (e: KeyboardEvent) => {
-      if (!p.shown || !(e.ctrlKey && e.shiftKey && e.code === 'KeyB')) return
+      if (!keyStateRef.current.shown || !(e.ctrlKey && e.shiftKey && e.code === 'KeyB')) return
       e.preventDefault()
       e.stopPropagation()
-      toggleBroadcast()
+      keyStateRef.current.toggleBroadcast()
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  })
+  }, [])
 
   const isShown = (id: string) => (max ? id === max : visible.some((s) => s.sessionId === id))
   const pendingSingles = p.pending.filter((x) => !x.groupId)
+  const moveItems = (sessionId: string): MenuItem[] => [
+    ...p.groups.map((g) => ({
+      label: `Открытая группа «${g.title}»`, detail: `${p.sessions.filter((s) => s.groupId === g.id).length} сессий`,
+      icon: 'grid' as const, onSelect: () => p.onMergeTabs(sessionId, groupKey(g.id))
+    })),
+    ...p.workspaces.filter((w) => !p.groups.some((g) => g.workspaceId === w.id)).map((w) => ({
+      label: `Workspace «${w.name}»`, detail: 'Добавить открытую сессию', icon: 'grid' as const,
+      onSelect: () => p.onMoveToWorkspace(sessionId, w)
+    })),
+    ...p.sessions.filter((s) => !s.groupId && s.sessionId !== sessionId).map((s) => ({
+      label: `Вкладка «${s.title}»`, detail: s.address, icon: 'terminal' as const,
+      onSelect: () => p.onMergeTabs(sessionId, s.sessionId)
+    })),
+    { label: 'Новый Workspace…', icon: 'plus' as const, sep: true, onSelect: () => p.onNewWorkspaceFromSession(sessionId) }
+  ]
+  const showMoveMenu = (sessionId: string, x: number, y: number) => openActionMenu(x, y, moveItems(sessionId), 'Добавить открытую сессию')
+  const dragType = 'application/x-pult-session-id'
+  const dropOnTab = (e: DragEvent, targetKey: string) => {
+    const sourceId = e.dataTransfer.getData(dragType)
+    if (!sourceId) return
+    e.preventDefault()
+    p.onMergeTabs(sourceId, targetKey)
+  }
 
   return (
     <div className="screen">
@@ -125,6 +155,8 @@ export function SessionsScreen(p: Props) {
                   className={['tab tab--group', key === p.activeTab && p.layout === 'tabs' && 'is-active', waiting > 0 && 'is-pending'].filter(Boolean).join(' ')}
                   title={g.workspaceId ? `Workspace «${g.title}»` : g.title}
                   onClick={() => p.onActivateTab(key)}
+                  onDragOver={(e) => { if (e.dataTransfer.types.includes(dragType)) e.preventDefault() }}
+                  onDrop={(e) => dropOnTab(e, key)}
                   onAuxClick={(e) => e.button === 1 && p.onCloseTab(key)}
                   onContextMenu={(e) =>
                     openContextMenu(e, [
@@ -151,6 +183,10 @@ export function SessionsScreen(p: Props) {
               <button
                 key={key}
                 role="tab"
+                draggable
+                onDragStart={(e) => { e.dataTransfer.setData(dragType, key); e.dataTransfer.effectAllowed = 'move' }}
+                onDragOver={(e) => { if (e.dataTransfer.types.includes(dragType)) e.preventDefault() }}
+                onDrop={(e) => dropOnTab(e, key)}
                 aria-selected={key === p.activeTab && p.layout === 'tabs'}
                 className={['tab', key === p.activeTab && p.layout === 'tabs' && 'is-active', p.broadcast && p.group.has(key) && 'in-group', s.closed && 'is-closed'].filter(Boolean).join(' ')}
                 onClick={() => p.onActivateTab(key)}
@@ -158,6 +194,7 @@ export function SessionsScreen(p: Props) {
                 onContextMenu={(e) =>
                   openContextMenu(e, [
                     { label: 'Открыть', icon: 'terminal', onSelect: () => p.onActivateTab(key) },
+                    { label: 'Добавить в Workspace…', icon: 'grid', onSelect: () => showMoveMenu(key, e.clientX, e.clientY) },
                     ...(!s.closed ? [{ label: 'В отдельное окно', icon: 'popout' as const, onSelect: () => p.onPopout(s) }] : [{ label: 'Переподключить', icon: 'reconnect' as const, onSelect: () => p.onReconnect(key) }]),
                     { label: 'Закрыть', icon: 'xmark', destructive: true, sep: true, onSelect: () => p.onCloseTab(key) }
                   ], s.title)
@@ -181,6 +218,11 @@ export function SessionsScreen(p: Props) {
         </div>
         <span className="screen__spacer" />
         <div className="no-drag toolbar">
+          {p.activeTab && !p.activeTab.startsWith('g:') && p.sessions.some((s) => s.sessionId === p.activeTab) && (
+            <Button variant="plain" size="sm" icon="grid" title="Объединить уже открытые SSH-вкладки, не переподключая их" onClick={(e) => showMoveMenu(p.activeTab!, e.clientX, e.clientY)}>
+              В Workspace
+            </Button>
+          )}
           <Button
             variant={p.broadcast ? 'filled' : 'tinted'}
             size="sm"

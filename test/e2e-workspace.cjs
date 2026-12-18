@@ -1,8 +1,8 @@
 // Folders, drag and drop, workspaces, group tabs. Usage as e2e-screens.cjs:
 // PW=$(npm root -g)/playwright node test/e2e-workspace.cjs <screenshot dir> [theme]
 // Renderer-only: out/renderer served over http on 127.0.0.1:5199, window.api mocked; saves are checked on the mock store.
-const { chromium } = require(process.env.PW)
-const OUT = process.argv[2], URL = 'http://127.0.0.1:5199/index.html'
+const { chromium } = require(process.env.PW || 'playwright')
+const OUT = process.argv[2], URL = process.env.PULT_TEST_URL || 'http://127.0.0.1:5199/index.html'
 const theme = process.argv[3] || 'oat'
 const store = {
   secretIds: [],
@@ -47,7 +47,7 @@ const TERM = (name) => `\x1b[38;2;143;179;217mLinux ${name} 6.1.0-28-amd64\x1b[0
 
 const assert = (cond, msg) => { if (!cond) { console.log('FAIL ' + msg); process.exitCode = 1 } else console.log('ok   ' + msg) }
 ;(async () => {
-  const b = await chromium.launch({ executablePath: '/opt/pw-browsers/chromium' })
+  const b = await chromium.launch(process.env.PULT_BROWSER ? { executablePath: process.env.PULT_BROWSER } : process.platform === 'win32' ? { channel: 'msedge' } : {})
   const page = await b.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
   const errs = []; page.on('pageerror', (e) => errs.push(e.message)); page.on('console', (m) => m.type() === 'error' && errs.push(m.text()))
   page.on('dialog', (d) => d.accept())
@@ -60,6 +60,7 @@ const assert = (cond, msg) => { if (!cond) { console.log('FAIL ' + msg); process
     window.__store = store; window.__broadcasts = []; window.__secrets = []
     window.platform = 'win32'
     window.api = {
+      ready() {}, lldpAutoStatus: async () => [], onLldpAutoStatus: on('lldp'),
       loadStore: async () => store, saveStore: async (s) => (Object.assign(store, JSON.parse(JSON.stringify(s))), store),
       setSecret: async (id, v) => (window.__secrets.push([id, v]), store),
       connect: async (hostId) => { const id = 's' + ++n; const h = store.hosts.find((x) => x.id === hostId)
@@ -126,16 +127,22 @@ const assert = (cond, msg) => { if (!cond) { console.log('FAIL ' + msg); process
 
   // 4. A folder opens as one more tab; its failure is reported once; broadcast stays on screen.
   await page.locator('.nav-item', { hasText: 'Хосты' }).first().click(); await card('Корпус А').click(); await card('Серверная 1.04').click()
-  await page.getByRole('button', { name: /Подключиться ко всем/ }).first().click(); await page.waitForTimeout(1500)
+  await page.getByRole('button', { name: /Открыть SSH для всех/ }).first().click(); await page.waitForTimeout(1500)
   assert(await page.locator('.tab--group').count() === 2, 'folder opens as a second group tab')
   assert(await page.locator('.pane:visible').count() === 4, 'folder tab shows its 4 live terminals (one host is down)')
   assert(await page.locator('.ds-banner', { hasText: 'не подключились 1 из 5' }).count() === 1, 'one combined error for the folder')
   await shot('w5-two-groups')
-  await page.locator('.broadcast__input').fill('display version'); await page.keyboard.press('Enter')
+  await page.locator('.bc-toggle').click()
+  await page.locator('.pane:visible .xterm').first().click()
+  await page.keyboard.type('display version'); await page.keyboard.press('Enter')
+  await page.waitForFunction(() => window.__broadcasts.length > 0)
   const bc = await page.evaluate(() => window.__broadcasts.at(-1))
   assert(bc && bc[0].length === 4, `broadcast goes only to the 4 sessions on screen (${bc && bc[0].length})`)
-  await page.locator('.tab--group', { hasText: 'Ядро' }).locator('.tab__close').click(); await page.waitForTimeout(300)
+  await page.locator('.tab--group', { hasText: 'Ядро' }).locator('.tab__close').click()
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Закрыть', exact: true }).click()
+  await page.locator('.tab--group', { hasText: 'Ядро' }).waitFor({ state: 'detached' })
   assert(await page.locator('.tab--group').count() === 1, 'closing a group tab closes it')
   console.log('errors', JSON.stringify(errs.slice(0, 10)))
   await b.close()
-})()
+  if (errs.length) throw new Error(errs.join('\n'))
+})().catch(error => { console.error(error); process.exit(1) })

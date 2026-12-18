@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from './components'
 
 /**
@@ -45,6 +45,8 @@ export function ConfirmHost() {
     q?.resolve(value)
     setQueue((qs) => qs.slice(1))
   }
+  const answerRef = useRef(answer)
+  answerRef.current = answer
   useEffect(() => {
     if (!q) return
     // Capture phase + stop: Escape/Enter here must not also close the sheet underneath.
@@ -52,11 +54,11 @@ export function ConfirmHost() {
       if (e.key !== 'Escape' && e.key !== 'Enter') return
       e.preventDefault()
       e.stopImmediatePropagation()
-      answer(e.key === 'Enter' ? q.choices[q.choices.length - 1].value : null)
+      answerRef.current(e.key === 'Enter' ? q.choices[q.choices.length - 1].value : null)
     }
     window.addEventListener('keydown', onKey, true)
     return () => window.removeEventListener('keydown', onKey, true)
-  })
+  }, [q])
   if (!q) return null
   return (
     <div className="ds-scrim ds-confirm-scrim" onMouseDown={(e) => e.target === e.currentTarget && answer(null)}>

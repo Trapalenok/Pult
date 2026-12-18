@@ -18,15 +18,20 @@ export function DetachedWindow({ session }: { session: PaneSession }) {
   const attempts = useRef(0)
 
   useEffect(() => {
+    let alive = true
     document.title = session.title
-    window.api.loadStore().then((s) => (setStore(s), applyTheme(s.settings)))
+    window.api.loadStore().then(
+      (s) => { if (alive) { setStore(s); applyTheme(s.settings) } },
+      () => {}
+    )
+    const offStore = window.api.onStoreChanged((s) => { setStore(s); applyTheme(s.settings) })
     const offData = window.api.onData(writeToTerminal)
     const offClosed = window.api.onClosed((id, reason) => {
       if (id !== session.sessionId) return
       noticeToTerminal(id, closedNotice(reason))
       setClosed(reason)
     })
-    return () => (offData(), offClosed())
+    return () => { alive = false; offStore(); offData(); offClosed() }
   }, [session])
 
   /** Same session id, same window: only the connection is new. */
@@ -86,7 +91,7 @@ export function DetachedWindow({ session }: { session: PaneSession }) {
         onFocus={() => {}}
         onInput={(id, d) => (d === '\r' && closedRef.current ? void reconnect() : window.api.write(id, d))}
         onReconnect={reconnect}
-        onClose={() => (window.api.close(session.sessionId), window.close())}
+        onClose={() => void Promise.resolve(window.api.close(session.sessionId)).finally(() => window.close())}
       />
     </div>
   )

@@ -94,10 +94,12 @@ function uniqueColumns(head: string[]): string[] {
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 /** Nested objects become dotted columns: credentials.username. */
-function flatten(o: Record<string, unknown>, prefix = '', out: Record<string, unknown> = {}, depth = 0): Record<string, unknown> {
+function flatten(o: Record<string, unknown>, prefix = '', out: Record<string, unknown> = Object.create(null) as Record<string, unknown>, depth = 0): Record<string, unknown> {
   for (const [k, v] of Object.entries(o)) {
+    if (UNSAFE_KEYS.has(k)) continue
     const key = prefix ? `${prefix}.${k}` : k
     if (isObj(v) && depth < 3) flatten(v, key, out, depth + 1)
     else out[key] = v
@@ -139,7 +141,19 @@ export function parseJson(text: string): RawFile {
     if (!isObj(v)) return
     const vals = Object.values(v)
     if (vals.length >= 2 && vals.every((x) => isObj(x) && Object.keys(x).length >= 2 && !Object.values(x).some(Array.isArray))) {
-      tables.push(objectsToTable(path, Object.entries(v).map(([key, x]) => ({ key, ...(x as Record<string, unknown>) }))))
+      tables.push(
+        objectsToTable(
+          path,
+          Object.entries(v).map(([key, x]) => {
+            const row = Object.create(null) as Record<string, unknown>
+            row.key = key
+            for (const [xk, xv] of Object.entries(x as Record<string, unknown>)) {
+              if (!UNSAFE_KEYS.has(xk)) row[xk] = xv
+            }
+            return row
+          })
+        )
+      )
       return
     }
     for (const [k, x] of Object.entries(v)) walk(x, path === '$' ? k : `${path}.${k}`, depth + 1)

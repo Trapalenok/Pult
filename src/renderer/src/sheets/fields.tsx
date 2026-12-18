@@ -4,7 +4,7 @@ import { Button, Field, Row, Select, Toggle } from '../design/components'
 import { Icon, type IconName } from '../design/icons'
 import { ALGO_LABEL, FOLDER_KINDS, TINTS, subtreeIds } from '../util'
 
-type Flag = 'winbox' | 'ping' | 'snmp' | 'jump'
+type Flag = 'winbox' | 'ping' | 'snmp'
 
 /** On/off that can also be "as above": a reset link appears once it is set on this level. */
 function InheritToggle({ value, inherited, onChange, label }: { value?: boolean; inherited: boolean; onChange(v: boolean | undefined): void; label: string }) {
@@ -53,8 +53,7 @@ export function connectionRows({ value, inherited, onChange }: {
     ),
     winbox: <Row label="WinBox (MikroTik)" icon="winbox" tint="teal">{flag('winbox', 'WinBox')}</Row>,
     ping: <Row label="Ping" icon="activity" tint="green">{flag('ping', 'Ping')}</Row>,
-    snmp: <Row label="SNMP v2c" icon="thermometer" tint="orange">{flag('snmp', 'SNMP')}</Row>,
-    jump: <Row label="Через jump-host" icon="shield" tint="purple">{flag('jump', 'Через jump-host')}</Row>
+    snmp: <Row label="SNMP v2c" icon="thermometer" tint="orange">{flag('snmp', 'SNMP')}</Row>
   }
 }
 
@@ -121,7 +120,7 @@ export function LoginRows({ store, ownerId, draft, onChange, inherited }: {
             <Field value={draft.username} placeholder={inherited.username ?? 'admin'} onChange={(e) => set({ username: e.target.value })} />
           </Row>
           <Row label="Пароль" icon="lock" tint="gray">
-            <Field type="password" autoComplete="new-password" value={draft.password} placeholder={hasOwn ? '•••••••• сохранён' : 'не задан'} onChange={(e) => set({ password: e.target.value })} />
+            <Field type="password" autoComplete="new-password" value={draft.password} placeholder={hasOwn ? '•••••••• сохранён' : 'не задан'} onChange={(e) => { const password = e.target.value; set({ password, ...(password ? { clearPassword: false } : {}) }) }} />
             {hasOwn && !draft.password && <Button variant="plain" size="sm" onClick={() => set({ clearPassword: true })}>Сбросить</Button>}
           </Row>
           <Row label="Сохранить как учётку">

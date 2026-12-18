@@ -2,8 +2,8 @@
 // Usage: build, serve out/renderer on 127.0.0.1:5199 (python3 -m http.server), then
 // PW=$(npm root -g)/playwright node test/e2e-jitter.cjs
 // Renderer-only E2E: out/renderer served over http, window.api mocked with sample data.
-const { chromium } = require(process.env.PW)
-const OUT = process.argv[2], URL = 'http://127.0.0.1:5199/index.html'
+const { chromium } = require(process.env.PW || 'playwright')
+const OUT = process.argv[2], URL = process.env.PULT_TEST_URL || 'http://127.0.0.1:5199/index.html'
 const theme = process.argv[3] || 'oat'
 const store = {
   secretIds: [],
@@ -43,7 +43,7 @@ const TERM = (name) => `\x1b[38;2;143;179;217mLinux ${name} 6.1.0-28-amd64\x1b[0
   `\x1b[1;38;2;232;167;124mnetadmin@${name}\x1b[0m:\x1b[38;2;143;179;217m~\x1b[0m$ ip -br a\r\nlo               \x1b[32mUNKNOWN\x1b[0m        127.0.0.1/8\r\nens192           \x1b[32mUP\x1b[0m             10.0.2.11/24\r\nens224           \x1b[31mDOWN\x1b[0m\r\n` +
   `\x1b[1;38;2;232;167;124mnetadmin@${name}\x1b[0m:\x1b[38;2;143;179;217m~\x1b[0m$ `
 ;(async () => {
-  const b = await chromium.launch({ executablePath: '/opt/pw-browsers/chromium' })
+  const b = await chromium.launch(process.env.PULT_BROWSER ? { executablePath: process.env.PULT_BROWSER } : process.platform === 'win32' ? { channel: 'msedge' } : {})
   const page = await b.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 })
   const errs = []; page.on('pageerror', (e) => errs.push(e.message)); page.on('console', (m) => m.type() === 'error' && errs.push(m.text()))
   await page.addInitScript(({ store, status }) => {
@@ -52,7 +52,9 @@ const TERM = (name) => `\x1b[38;2;143;179;217mLinux ${name} 6.1.0-28-amd64\x1b[0
     const emit = (ch, ...a) => (subs[ch] || []).forEach((cb) => cb(...a))
     window.platform = 'win32'
     window.__emit = emit
+    window.__store = store
     window.api = {
+      ready() {}, lldpAutoStatus: async () => [], onLldpAutoStatus: on('lldp'),
       // The real save goes through IPC and disk: answer late.
       loadStore: async () => store, saveStore: (s) => new Promise((r) => setTimeout(() => r(JSON.parse(JSON.stringify(Object.assign(store, s)))), 400)), setSecret: async () => store,
       connect: async () => ({}), scrollback: async () => ({ data: '', end: 0 }), onStoreChanged: on('store'), onHostKeyPrompt: on('hk'), onHostKeyCancel: on('hkc'), answerHostKey() {}, write() {}, broadcast() {}, resize() {}, close() {}, popout() {},
@@ -90,6 +92,9 @@ const TERM = (name) => `\x1b[38;2;143;179;217mLinux ${name} 6.1.0-28-amd64\x1b[0
   console.log('x offset while dragging, then after release:', track.join(' '))
   const back = track.slice(20).filter((x) => x < 190).length
   console.log('samples after release where the node jumped back:', back)
-  console.log('saved x:', await page.evaluate(() => 0) , JSON.stringify(errs.slice(0, 5)))
+  const saved = await page.evaluate(() => window.__store.maps[0].nodes.find(n => n.hostId === 'h5').x)
+  console.log('saved x:', saved)
+  if (saved <= 640 || back || !r.count || r.hidden || r.recreated || !r.same) throw new Error('Map stability or persistence failed')
   await b.close()
-})()
+  if (errs.length) throw new Error(errs.join('\n'))
+})().catch(error => { console.error(error); process.exit(1) })

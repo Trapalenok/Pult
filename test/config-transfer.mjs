@@ -2,7 +2,7 @@
 // No user's database, Electron window or network is accessed.
 import assert from 'node:assert/strict'
 import { build } from 'esbuild'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -12,7 +12,7 @@ try {
   const bundle = join(temp, 'transfer.mjs')
   await build({
     stdin: { contents: `export * from './src/main/store/transfer';
-      export { saveStore, setSecret, getSecret, dumpStore, loadStore, saveAutomaticLldp } from './src/main/store/json-store';
+      export { trustHost, getKnownKeys, saveStore, setSecret, getSecret, dumpStore, loadStore, saveAutomaticLldp, saveVmResult } from './src/main/store/json-store';
       export { resolveLogin, snmpCommunityOwner, effectiveSettings } from './src/shared/inherit';
       export { readForeign } from './src/main/store/foreign-parse';`, resolveDir: process.cwd() },
     bundle: true, platform: 'node', format: 'esm', outfile: bundle,
@@ -27,7 +27,7 @@ try {
           showOpenDialog: async () => ({ canceled: false, filePaths: [state.file] })
         };
         export const safeStorage = {
-          isEncryptionAvailable: () => true,
+          isEncryptionAvailable: () => !state.unavailable,
           encryptString: s => Buffer.from(state.machine + ':' + s),
           decryptString: b => {
             const s = b.toString();
@@ -60,6 +60,7 @@ try {
   source.api.saveStore(store)
   const secrets = { h: 'test-host-secret', f: 'test-folder-secret', c: 'test-account-secret', 'snmp:f': 'test-community', 'snmp:h': 'test-host-community' }
   for (const [id, value] of Object.entries(secrets)) source.api.setSecret(id, value)
+  source.api.trustHost('192.0.2.1', 22, { keyType: 'rsa', fingerprint: 'test-key' })
   await source.api.exportConfig(null, 'export-password')
   const exported = readFileSync(transferFile, 'utf8')
   for (const value of Object.values(secrets)) assert.ok(!exported.includes(value), 'export does not expose plaintext passwords')
@@ -75,6 +76,10 @@ try {
   assert.throws(() => dest.api.importApply(preview.token, 'merge', 'wrong'), /Неверный пароль/)
   assert.equal(readFileSync(join(dest.dir, 'store.json'), 'utf8'), before, 'failed attempts do not mutate database')
   const imported = dest.api.importApply(preview.token, 'merge', 'export-password')
+  assert.deepEqual(dest.api.getKnownKeys('192.0.2.1', 22), [], 'keys require explicit consent')
+  const consent = await dest.api.importPick(null)
+  dest.api.importApply(consent.token, 'merge', 'export-password', true)
+  assert.equal(dest.api.getKnownKeys('192.0.2.1', 22)[0].fingerprint, 'test-key')
   for (const [id, value] of Object.entries(secrets)) assert.equal(dest.api.getSecret(id), value)
   assert.equal(imported.hosts[0].lldpAuto, true)
   assert.equal(imported.hosts[2].lldpAuto, false)
@@ -120,6 +125,88 @@ try {
   const plainImported = plain.api.importApply(noSecrets.token, 'merge')
   assert.equal(plainImported.hosts[0].overrides.username, 'host-user', 'login does not depend on file password')
   assert.deepEqual(plainImported.secretIds, [])
+
+  plain.api.setSecret('h', 'previous')
+  const replacePlain = await plain.api.importPick(null)
+  plain.api.importApply(replacePlain.token, 'replace')
+  assert.equal(plain.api.getSecret('h'), undefined, 'replacement cannot inherit an old password by id')
+  const changed = JSON.parse(exported)
+  changed.store.hosts[0].address = '192.0.2.55'
+  writeFileSync(transferFile, JSON.stringify(changed))
+  const tampered = await plain.api.importPick(null)
+  assert.throws(() => plain.api.importApply(tampered.token, 'merge', 'export-password'), /изменено/)
+  assert.equal(plain.api.loadStore().hosts[0].address, '192.0.2.1')
+  for (const mutate of [
+    s => s.hosts.push(s.hosts[0]), s => { s.folders[0].parentId = 'f' },
+    s => { s.hosts[0].overrides.port = 70000 }
+  ]) {
+    const invalid = JSON.parse(exported)
+    mutate(invalid.store)
+    writeFileSync(transferFile, JSON.stringify(invalid))
+    await assert.rejects(plain.api.importPick(null), /повреждён/)
+  }
+  const migrated = await machine('migrated')
+  const path = join(migrated.dir, 'store.json')
+  writeFileSync(path, JSON.stringify({ ...store, secrets: { h: 'plain:' + Buffer.from('old password').toString('base64') } }))
+  assert.equal(migrated.api.getSecret('h'), 'old password')
+  for (const file of [path, path + '.bak']) assert.ok(!readFileSync(file, 'utf8').includes('plain:'))
+  const broken = await machine('broken')
+  const badPath = join(broken.dir, 'store.json')
+  writeFileSync(badPath, '{invalid')
+  assert.throws(() => broken.api.loadStore(), /store.json/)
+  assert.throws(() => broken.api.saveStore(empty), /store.json/)
+  assert.equal(readFileSync(badPath, 'utf8'), '{invalid')
+  const locked = await machine('locked')
+  locked.api.saveStore(store)
+  globalThis.__transferTest.unavailable = true
+  assert.throws(() => locked.api.setSecret('h', 'cannot-save'), /недоступно/)
+  assert.equal(locked.api.getSecret('h'), undefined)
+
+  const vmMachine = await machine('vm')
+  vmMachine.api.saveStore({ ...empty, hosts: [{ id: 'vm', folderId: null, name: '192.0.2.9', description: 'Ответственный: инженер', address: '192.0.2.9', overrides: {}, vm: { kind: 'windows' } }] })
+  const staleVm = vmMachine.api.loadStore()
+  const firstVm = vmMachine.api.saveVmResult('vm', 'windows', { vmName: 'VM-APP01', hostName: 'HV01', hostIp: '192.0.2.10', checkedAt: 1000 })
+  assert.equal(firstVm.hosts[0].name, 'VM-APP01')
+  assert.equal(firstVm.hosts[0].description, 'HV01 (192.0.2.10)\nОтветственный: инженер')
+  staleVm.hosts[0].name = 'renamed'
+  staleVm.hosts[0].description = 'Ответственный: другой инженер'
+  const preservedVm = vmMachine.api.saveStore(staleVm)
+  assert.equal(preservedVm.hosts[0].vm.placement.hostName, 'HV01', 'stale edit preserves background VM placement')
+  assert.equal(preservedVm.hosts[0].name, 'VM-APP01', 'stale edit keeps discovered VM name')
+  assert.equal(preservedVm.hosts[0].description, 'HV01 (192.0.2.10)\nОтветственный: другой инженер')
+  const migratedVm = vmMachine.api.saveVmResult('vm', 'windows', { vmName: 'VM-APP01', hostName: 'HV02', checkedAt: 2000 })
+  assert.equal(migratedVm.hosts[0].vm.placement.previousHostName, 'HV01')
+  assert.equal(migratedVm.hosts[0].vm.placement.movedAt, 2000)
+  assert.equal(migratedVm.hosts[0].description, 'HV02\nОтветственный: другой инженер')
+  const offlineVm = vmMachine.api.saveVmResult('vm', 'windows', undefined, 'unreachable')
+  assert.equal(offlineVm.hosts[0].vm.placement.hostName, 'HV02', 'failed scan keeps last known placement')
+  assert.equal(offlineVm.hosts[0].name, 'VM-APP01')
+  assert.equal(offlineVm.hosts[0].description, migratedVm.hosts[0].description)
+  const physicalDraft = vmMachine.api.loadStore()
+  physicalDraft.hosts[0].vm = { kind: 'windows-host' }
+  const physicalMode = vmMachine.api.saveStore(physicalDraft)
+  assert.equal(physicalMode.hosts[0].description, 'Ответственный: другой инженер', 'switching away from VM removes its managed placement line')
+  const physicalResult = vmMachine.api.saveVmResult('vm', 'windows-host', { vmName: 'BARE01', hostName: 'BARE01', checkedAt: 3000 })
+  assert.equal(physicalResult.hosts[0].name, 'BARE01')
+  assert.equal(physicalResult.hosts[0].description, 'Ответственный: другой инженер', 'physical host discovery preserves manual description')
+  assert.equal(physicalResult.hosts[0].vm.managedDescription, undefined)
+
+  const cachedVm = await machine('cached-vm')
+  writeFileSync(join(cachedVm.dir, 'store.json'), JSON.stringify({ ...empty, secrets: {}, knownHosts: {}, hosts: [
+    { id: 'old-vm', folderId: null, name: '192.0.2.20', description: 'Моя заметка', address: '192.0.2.20', overrides: {}, vm: { kind: 'windows', placement: { vmName: 'VM-CACHED', hostName: 'HV03', checkedAt: 3000 } } }
+  ] }))
+  const upgradedVm = cachedVm.api.loadStore().hosts[0]
+  assert.equal(upgradedVm.name, 'VM-CACHED', 'old placement is shown as the host name after upgrade')
+  assert.equal(upgradedVm.description, 'HV03\nМоя заметка')
+  assert.equal(JSON.parse(readFileSync(join(cachedVm.dir, 'store.json'), 'utf8')).hosts[0].vm.managedDescription, 'HV03')
+
+  const previousFormat = await machine('previous-vm-format')
+  writeFileSync(join(previousFormat.dir, 'store.json'), JSON.stringify({ ...empty, secrets: {}, knownHosts: {}, hosts: [
+    { id: 'formatted-vm', folderId: null, name: 'VM-APP01', description: 'Физический хост: HV04 (192.0.2.40)\nМоя заметка', address: '192.0.2.21', overrides: {}, vm: { kind: 'windows', managedDescription: 'Физический хост: HV04 (192.0.2.40)', placement: { vmName: 'VM-APP01', hostName: 'HV04', hostIp: '192.0.2.40', checkedAt: 4000 } } }
+  ] }))
+  const reformattedVm = previousFormat.api.loadStore().hosts[0]
+  assert.equal(reformattedVm.description, 'HV04 (192.0.2.40)\nМоя заметка', 'old prefix is removed without losing the manual description')
+  assert.equal(reformattedVm.vm.managedDescription, 'HV04 (192.0.2.40)')
 
   for (const filename of ['export.json', 'export.txt']) {
     assert.throws(() => dest.api.readForeign(Buffer.from(exported), filename, () => { throw Error('no SQL expected') }), /Перенос конфигурации/)

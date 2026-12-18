@@ -2,7 +2,7 @@ import { randomUUID } from 'crypto'
 import { readFileSync } from 'fs'
 import { StringDecoder } from 'string_decoder'
 import type { Duplex } from 'stream'
-import type { Algorithms, Client, ClientChannel, ConnectConfig } from 'ssh2'
+import type { Algorithms, Client, Client as SshClientType, ClientChannel, ConnectConfig } from 'ssh2'
 import type { EffectiveSettings, Host } from '@shared/types'
 import { algorithmsFor } from './algorithms'
 import { isYes, LineReader, loginFlow } from './login'
@@ -40,6 +40,7 @@ type Ended = Pick<Session, 'scrollback' | 'scrollbackSize' | 'total' | 'cols' | 
 
 export class SessionManager {
   private sessions = new Map<string, Session>()
+  private stopped = false
   /** Sessions that lost their connection but whose pane is still open, so "Переподключить" can reuse the id. */
   private ended = new Map<string, Ended>()
 
@@ -62,7 +63,7 @@ export class SessionManager {
     cols: number,
     rows: number,
     verifyHostKey: (blob: Buffer) => Promise<boolean>,
-    /** Channel through the jump host to host:port; direct TCP when absent. */
+    /** A preconnected direct TCP socket, when the caller resolved the address first. */
     sock?: Duplex,
     /** Offer only this KEX method and host key type (a pair that is known to work, or the next one to try). */
     only?: Pair,
@@ -74,16 +75,27 @@ export class SessionManager {
      */
     reuseId?: string
   ): Promise<string> {
+    if (this.stopped) {
+      sock?.destroy()
+      throw new Error('Pult закрывается')
+    }
     const password = login.password
-    const { Client } = await ssh2
-    // Read before anything is registered: a missing key file must not leave a dead session behind.
+    let Client: typeof SshClientType
     let privateKey: Buffer | undefined
     try {
-      privateKey = host.privateKeyPath ? readFileSync(host.privateKeyPath) : undefined
+      ;({ Client } = await ssh2)
+      // Read before anything is registered: a missing key file must not leave a dead session behind.
+      try {
+        privateKey = host.privateKeyPath ? readFileSync(host.privateKeyPath) : undefined
+      } catch (e) {
+        throw new Error(`Не удалось прочитать файл ключа ${host.privateKeyPath}: ${(e as Error).message}`)
+      }
+      if (reuseId && this.sessions.has(reuseId)) throw new Error('Сессия ещё подключена.')
+      if (this.stopped) throw new Error('Pult закрывается')
     } catch (e) {
-      throw new Error(`Не удалось прочитать файл ключа ${host.privateKeyPath}: ${(e as Error).message}`)
+      sock?.destroy()
+      throw e
     }
-    if (reuseId && this.sessions.has(reuseId)) throw new Error('Сессия ещё подключена.')
     const sessionId = reuseId ?? randomUUID()
     const client = new Client()
     const before = reuseId ? this.ended.get(reuseId) : undefined
@@ -171,7 +183,7 @@ export class SessionManager {
         if (flow.state.typed && remember && flow.state.username && flow.state.password !== undefined) {
           session.reader = reader
           const answer = await reader.ask('Запомнить логин и пароль для этого хоста? [Enter — да, n — нет]: ', true)
-          if (!this.sessions.has(sessionId)) return
+          if (!isCurrent()) return
           if (isYes(answer)) {
             try {
               remember(flow.state.username, flow.state.password)
@@ -189,8 +201,8 @@ export class SessionManager {
           // A multi-byte character (Cyrillic in Huawei banners) can be split across chunks.
           const out = new StringDecoder('utf8')
           const err2 = new StringDecoder('utf8')
-          stream.on('data', (d: Buffer) => this.emit(sessionId, out.write(d)))
-          stream.stderr.on('data', (d: Buffer) => this.emit(sessionId, err2.write(d)))
+          stream.on('data', (d: Buffer) => isCurrent() && this.emit(sessionId, out.write(d)))
+          stream.stderr.on('data', (d: Buffer) => isCurrent() && this.emit(sessionId, err2.write(d)))
           stream.on('close', () => closeCurrent('соединение закрыто сервером'))
           if (live) return
           live = true
@@ -237,6 +249,10 @@ export class SessionManager {
     return this.sessions.has(sessionId)
   }
 
+  activeCount(): number {
+    return this.sessions.size
+  }
+
   write(sessionId: string, data: string): void {
     const s = this.sessions.get(sessionId)
     if (s?.reader) s.reader.feed(data)
@@ -277,6 +293,7 @@ export class SessionManager {
   }
 
   closeAll(): void {
+    this.stopped = true
     for (const id of [...this.sessions.keys()]) this.close(id)
     this.ended.clear()
   }
